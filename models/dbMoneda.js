@@ -1,3 +1,4 @@
+
 import mongoose from "mongoose";
 
 const MonedaSchema = new mongoose.Schema({
@@ -7,7 +8,7 @@ const MonedaSchema = new mongoose.Schema({
     enum: ["TIENDITA", "MONASTERIO"],
     default: "TIENDITA"
   },
-  operacion: { type: String, required: true }, // VENTA, ABONO, ANULACIÓN, etc.
+  operacion: { type: String, required: true },
   factura: { type: Number, required: true },
   total: { type: Number, required: true },
 
@@ -33,7 +34,12 @@ const MonedaSchema = new mongoose.Schema({
   efectivoD: { type: Number, default: 0 },
   zelle: { type: Number, default: 0 },
   referenciaZ: { type: String, default: "" },
-  bancoZ: { type: String, default: "" }
+  bancoZ: { type: String, default: "" },
+
+  // PAGOS EN BINANCE (USDT)
+  binanceUSDT: { type: Number, default: 0 },
+  referenciaBinance: { type: String, default: "", trim: true },
+  tasaUSDT: { type: Number, default: 1, min: 0.00000001 }
 
 }, { timestamps: true });
 

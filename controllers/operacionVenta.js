@@ -39,7 +39,8 @@ const montos = [
   "puntoBs",
   "pagomovilBs",
   "efectivoD",
-  "zelle"
+  "zelle",
+  "binanceUSDT"
 ];
 
 const referencias = [
@@ -52,8 +53,10 @@ const referencias = [
   "referenciaPMBs",
   "bancoPMBs",
   "referenciaZ",
-  "bancoZ"
+  "bancoZ",
+  "referenciaBinance"
 ];
+
 
 const redondear = (valor) =>
   Math.round(
@@ -83,12 +86,9 @@ function numero(
 }
 
 // PREPARAR EL PAGO O EL VUELTO
+
 function prepararMoneda(datos, venta, operacion) {
-  if (
-    !datos ||
-    typeof datos !== "object" ||
-    Array.isArray(datos)
-  ) {
+  if (!datos || typeof datos !== "object" || Array.isArray(datos)) {
     throw fallo(400, "Pago inválido");
   }
 
@@ -96,11 +96,7 @@ function prepararMoneda(datos, venta, operacion) {
     diaComercial(datos.fecha) !== diaComercial(venta.fecha) ||
     datos.sede !== venta.sede
   ) {
-    throw fallo(
-      409,
-      "El pago preparado corresponde a otra fecha o sede. " +
-      "Confírmelo de nuevo."
-    );
+    throw fallo(409, "El pago preparado corresponde a otra fecha o sede. Confírmelo de nuevo.");
   }
 
   const salida = {
@@ -108,28 +104,21 @@ function prepararMoneda(datos, venta, operacion) {
     sede: venta.sede,
     factura: venta.factura,
     operacion,
-    total: 0
+    total: 0,
+    tasaUSDT: 1
   };
 
   for (const campo of montos) {
     const valor = datos[campo] ?? 0;
 
     if (operacion === "VUELTOS") {
-      numero(
-        valor,
-        campo,
-        -Infinity,
-        0
-      );
+      numero(valor, campo, -Infinity, 0);
 
       if (
         !["efectivoP", "efectivoBs", "efectivoD"].includes(campo) &&
         valor !== 0
       ) {
-        throw fallo(
-          400,
-          "El vuelto solo admite efectivo"
-        );
+        throw fallo(400, "El vuelto solo admite efectivo");
       }
     } else {
       numero(valor, campo);
@@ -141,42 +130,40 @@ function prepararMoneda(datos, venta, operacion) {
   for (const campo of referencias) {
     const valor = datos[campo] ?? "";
 
-    if (
-      !["string", "number"].includes(typeof valor)
-    ) {
-      throw fallo(
-        400,
-        "Referencia inválida"
-      );
+    if (!["string", "number"].includes(typeof valor)) {
+      throw fallo(400, "Referencia inválida");
     }
 
-    salida[campo] = String(valor);
+    salida[campo] = String(valor).trim();
   }
 
   if (operacion !== "VUELTOS") {
-    if (
-      salida.puntoBs > 0 &&
-      (!salida.refPunto || !salida.lotePunto)
-    ) {
-      throw fallo(
-        400,
-        "Faltan referencia o lote del punto"
-      );
+    if (salida.puntoBs > 0 && (!salida.refPunto || !salida.lotePunto)) {
+      throw fallo(400, "Faltan referencia o lote del punto");
     }
 
-    if (
-      salida.transferenciaP > 0 &&
-      (!salida.referenciaP || !salida.bancoP)
-    ) {
-      throw fallo(
-        400,
-        "Faltan referencia o banco de la transferencia COP"
-      );
+    if (salida.transferenciaP > 0 && (!salida.referenciaP || !salida.bancoP)) {
+      throw fallo(400, "Faltan referencia o banco de la transferencia COP");
     }
+
+    if (salida.binanceUSDT > 0) {
+      if (!salida.referenciaBinance) {
+        throw fallo(400, "Debe ingresar la referencia del pago por Binance");
+      }
+
+      if (datos.tasaUSDT !== undefined && datos.tasaUSDT !== 1) {
+        throw fallo(400, "La tasa comercial de USDT no coincide");
+      }
+    } else {
+      salida.referenciaBinance = "";
+    }
+  } else {
+    salida.referenciaBinance = "";
   }
 
   return salida;
 }
+
 
 // COMPROBAR UN PAGO O VUELTO EXISTENTE
 async function movimientoAnterior(
@@ -869,29 +856,36 @@ const advertencias = [
         );
       }
 
-      const aUSD = (movimiento) => {
-        if (!movimiento) return 0;
+      
+const aUSD = (movimiento) => {
+  if (!movimiento) return 0;
 
-        const dolares =
-          Number(movimiento.efectivoD || 0) +
-          Number(movimiento.zelle || 0);
+  const dolares =
+    Number(movimiento.efectivoD || 0) +
+    Number(movimiento.zelle || 0);
 
-        const pesos =
-          Number(movimiento.efectivoP || 0) +
-          Number(movimiento.transferenciaP || 0);
+  const pesos =
+    Number(movimiento.efectivoP || 0) +
+    Number(movimiento.transferenciaP || 0);
 
-        const bolivares =
-          Number(movimiento.efectivoBs || 0) +
-          Number(movimiento.transferenciaBs || 0) +
-          Number(movimiento.puntoBs || 0) +
-          Number(movimiento.pagomovilBs || 0);
+  const bolivares =
+    Number(movimiento.efectivoBs || 0) +
+    Number(movimiento.transferenciaBs || 0) +
+    Number(movimiento.puntoBs || 0) +
+    Number(movimiento.pagomovilBs || 0);
 
-        return (
-          dolares +
-          pesos / Number(tasa.tasaP) +
-          bolivares / Number(tasa.tasaD)
-        );
-      };
+  const binance =
+    Number(movimiento.binanceUSDT || 0) *
+    Number(movimiento.tasaUSDT ?? 1);
+
+  return (
+    dolares +
+    pesos / Number(tasa.tasaP) +
+    bolivares / Number(tasa.tasaD) +
+    binance
+  );
+};
+
 
       const neto =
         aUSD(pagoDatos) +
@@ -917,9 +911,30 @@ const advertencias = [
         ? neto
         : total;
 
-      pago = pagoAnterior || new Moneda();
+      
+if (pagoDatos.binanceUSDT > 0) {
+  const filtroBinance = {
+    referenciaBinance: pagoDatos.referenciaBinance,
+    binanceUSDT: { $gt: 0 }
+  };
 
-      pago.set(pagoDatos);
+  if (pagoAnterior) {
+    filtroBinance._id = { $ne: pagoAnterior._id };
+  }
+
+  const binanceDuplicado = await Moneda
+    .findOne(filtroBinance)
+    .session(session);
+
+  if (binanceDuplicado) {
+    throw fallo(409, "Esta referencia de Binance ya está registrada en otro pago.");
+  }
+}
+
+pago = pagoAnterior || new Moneda();
+
+pago.set(pagoDatos);
+
 
       await pago.save({ session });
 
