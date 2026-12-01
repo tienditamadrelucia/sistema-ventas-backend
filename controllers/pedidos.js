@@ -2613,23 +2613,15 @@ export async function registrarPreparacionPedido(
 function comprobarDespachoPedido(
   pedido,
   version
-) {
-
-  comprobarPedidoActivo(pedido);
-
-  if (
-    !pedido.fechaRecepcionMonasterio ||
-    !pedido.fechaInicioElaboracion
   ) {
-
-    throw fallo(
-      409,
-      "Debe confirmar la recepción e iniciar " +
-      "la elaboración del pedido."
-    );
+  comprobarPedidoActivo(pedido);
+if (!pedido.fechaRecepcionMonasterio) {
+  throw fallo(
+    409,
+    "Debe confirmar la recepción del pedido."
+  );
 
   }
-
   if (
     pedido.modificacionPendiente ||
     pedido.revisionConfirmadaMonasterio !==
@@ -2667,112 +2659,73 @@ function prepararArticulosDespacho(
   pedido,
   datos
 ) {
-
   if (
     !Array.isArray(datos) ||
     !datos.length ||
     datos.length > 100
   ) {
-
     throw fallo(
       400,
       "Debe seleccionar los artículos a despachar."
     );
-
   }
-
   const identificadores = new Set();
-
   const articulos = [];
-
   for (const dato of datos) {
-
     if (
       !dato ||
       typeof dato !== "object" ||
       Array.isArray(dato)
     ) {
-
       throw fallo(
         400,
         "Artículo de despacho inválido."
       );
-
     }
-
     const articuloId = validarIdPedido(
       dato.articuloId
     );
-
     const clave = String(articuloId);
-
     if (identificadores.has(clave)) {
-
       throw fallo(
         400,
         "No puede repetir un artículo en el envío."
       );
-
     }
-
     identificadores.add(clave);
-
     const articulo =
       buscarArticuloPedido(
         pedido,
         articuloId
       );
-
     const cantidad = cantidadPedido(
       dato.cantidad
     );
-
-    const pendientes =
-      pendientesArticulo(articulo);
-
-    if (cantidad > pendientes.porEnviar) {
-
-      throw fallo(
-
-        409,
-
-        `Solo puede despachar ` +
-        `${pendientes.porEnviar} de ` +
-        `${articulo.descripcion}.`
-
-      );
-
-    }
-
+const pendienteDespacho = redondearCantidad(
+  articulo.cantidad - articulo.cantidadEnviada
+);
+if (cantidad > pendienteDespacho) {
+  throw fallo(
+    409,
+    `Solo puede despachar ${pendienteDespacho} de ${articulo.descripcion}.`
+  );
+}
     articulos.push({
-
       articuloPedidoId: articulo._id,
-
       productoId: articulo.productoId,
-
       codigo: articulo.codigo,
-
       descripcion: articulo.descripcion,
-
       medida: articulo.medida,
-
       cantidadEnviada: cantidad,
-
       cantidadRecibida: 0,
-
       observacionesEnvio: textoPedido(
         dato.observaciones,
         1000
       ),
-
       observacionesRecepcion: ""
-
     });
-
   }
-
   return articulos;
-
 }
 
 // =============================================
@@ -2783,20 +2736,14 @@ export async function despacharPedidoTiendita(
   req,
   res
 ) {
-
   let fotografias = [];
-
   let guardado = false;
-
   try {
-
     const responsable = responsablePedido(
       req,
       MONASTERIO
     );
-
     const datos = req.body || {};
-
     const observaciones = textoPedido(
       datos.observaciones,
       2000
@@ -2804,72 +2751,52 @@ export async function despacharPedidoTiendita(
 
     // Los datos llegan mediante FormData
     // porque incluyen fotografías.
-
     const versionTexto = String(
       datos.version ?? ""
     );
-
     if (!/^\d+$/.test(versionTexto)) {
-
       throw fallo(
         400,
         "Versión del pedido inválida."
       );
-
     }
-
     const version = Number(versionTexto);
-
     let datosArticulos;
-
     try {
-
       datosArticulos =
         typeof datos.articulos === "string"
-
           ? JSON.parse(datos.articulos)
-
           : datos.articulos;
-
     } catch {
-
       throw fallo(
         400,
         "No se pudieron interpretar los artículos."
       );
-
     }
 
     // -----------------------------------------
     // FOTOGRAFÍAS OBLIGATORIAS
     // -----------------------------------------
-
     const archivos = req.files || [];
-
     if (!archivos.length) {
-
       throw fallo(
         400,
         "Debe adjuntar al menos una fotografía " +
         "de los productos que está despachando."
       );
-
     }
 
     // -----------------------------------------
     // VALIDAR ANTES DE SUBIR LAS FOTOGRAFÍAS
     // -----------------------------------------
-
     const existente =
       await obtenerPedidoInterno(
         req.params.id
       );
-
     comprobarDespachoPedido(
       existente,
       version
     );
-
     prepararArticulosDespacho(
       existente,
       datosArticulos
@@ -2878,97 +2805,70 @@ export async function despacharPedidoTiendita(
     // -----------------------------------------
     // ALMACENAR FOTOGRAFÍAS
     // -----------------------------------------
-
     fotografias =
       await guardarFotografiasPedido(
-
         archivos,
-
         "DESPACHO",
-
         responsable
-
       );
 
     // -----------------------------------------
     // REGISTRAR ENVÍO MEDIANTE TRANSACCIÓN
     // -----------------------------------------
-
     const resultado = await transaccionPedido(
-
       async session => {
-
         const pedido =
           await obtenerPedidoInterno(
             req.params.id,
             session
           );
-
         comprobarDespachoPedido(
           pedido,
           version
         );
-
         const articulosEnvio =
           prepararArticulosDespacho(
             pedido,
             datosArticulos
           );
-
         const fechaEnvio = new Date();
 
         // -------------------------------------
         // NUMERACIÓN DE ENVÍOS DEL PEDIDO
         // -------------------------------------
-
         const ultimoEnvio =
           await EnvioPedido.findOne({
-
             pedidoId: pedido._id
-
           })
-
             .sort({
               numeroEnvio: -1
             })
-
             .session(session)
-
             .lean();
-
         const numeroEnvio =
           (ultimoEnvio?.numeroEnvio || 0) + 1;
 
         // -------------------------------------
         // ACTUALIZAR CANTIDADES ENVIADAS
         // -------------------------------------
-
         for (
           const articuloEnvio of articulosEnvio
         ) {
-
           const articulo =
             buscarArticuloPedido(
-
               pedido,
-
               articuloEnvio.articuloPedidoId
-
             );
-
-          articulo.cantidadEnviada =
-            redondearCantidad(
-
-              articulo.cantidadEnviada +
-
-              articuloEnvio.cantidadEnviada
-
-            );
-
-          validarCantidadesArticulo(
-            articulo
+          articulo.cantidadEnviada = redondearCantidad(
+          articulo.cantidadEnviada +
+          articuloEnvio.cantidadEnviada
           );
 
+          articulo.cantidadPreparada = Math.max(
+          articulo.cantidadPreparada,
+          articulo.cantidadEnviada
+          );
+          validarCantidadesArticulo(articulo);
         }
 
         // -------------------------------------
