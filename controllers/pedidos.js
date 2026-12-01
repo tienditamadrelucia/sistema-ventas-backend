@@ -402,7 +402,7 @@ async function prepararArticuloPedido(
 
   const producto = await Producto.findOne({
 
-    _id: productoId,
+    _id: datos.productoId,
     disponibleParaPedidos: true,
     $or: [
       { sede: TIENDITA },
@@ -445,38 +445,24 @@ async function prepararArticuloPedido(
   // -----------------------------------------
 
   const articulo = {
-
     productoId: producto._id,
-
     codigo: producto.codigo,
-
     descripcion: producto.descripcion,
-
     medida: producto.medida || "",
-
     categoria,
-
     tipoFormulario,
-
     cantidad: cantidadPedido(
       datos.cantidad
     ),
-
     cantidadPreparada: 0,
-
     cantidadEnviada: 0,
-
     cantidadRecibida: 0,
-
     cantidadEntregada: 0,
-
     observaciones: textoPedido(
       datos.observaciones,
       2000
     ),
-
     fotografias: []
-
   };
 
   // -----------------------------------------
@@ -484,102 +470,71 @@ async function prepararArticuloPedido(
   // -----------------------------------------
 
   if (categoria === "ORNAMENTOS") {
-
     articulo.color = textoPedido(
       datos.color,
       100
     );
-
     articulo.talla = textoPedido(
       datos.talla,
       100
     );
-
     articulo.medidasEspeciales = textoPedido(
       datos.medidasEspeciales,
       1000
     );
-
     articulo.bordado = textoPedido(
       datos.bordado,
       1000
     );
 
     // Medidas especiales para manteles.
-
     if (tipoFormulario === "MANTEL") {
-
       articulo.medidasAltar =
         prepararMedidasAltar(datos);
-
     }
-
   }
 
   // -----------------------------------------
   // COMIDAS
   // -----------------------------------------
-
   if (categoria === "COMIDAS") {
-
     // Combos y comidas emplatadas.
-
     if (
       ["COMBO", "EMPLATADO"].includes(
         tipoFormulario
       )
     ) {
-
       articulo.tipoCarne = opcionPedido(
-
         datos.tipoCarne,
-
         ["PERNIL", "GALLINA"],
-
         "Debe seleccionar pernil o gallina."
-
       );
-
     }
 
     // Presentación de comidas.
-
     if (tipoFormulario === "EMPLATADO") {
-
       articulo.presentacion = opcionPedido(
-
-        datos.presentacion || "EMPLATADO",
-
-        ["EMPLATADO", "EMPACADO"],
-
+        datos.presentacion || "EMPLATADO CALIENTE",
+        ["EMPLATADO CALIENTE", "SIN EMPLATAR FRÍO"],
         "Seleccione una presentación válida."
-
       );
-
     }
 
     // Sabores de ponches.
-
     if (tipoFormulario === "PONCHE") {
-
       articulo.sabor = textoPedido(
         datos.sabor,
         150,
         true
       );
-
     }
-
   }
 
   // -----------------------------------------
   // VALIDACIÓN FINAL
   // -----------------------------------------
-
   validarCantidadesArticulo(articulo);
-
   return articulo;
-
 }
 
 // =============================================
@@ -590,44 +545,32 @@ async function prepararArticulosPedido(
   datos,
   session
 ) {
-
   if (
     !Array.isArray(datos) ||
     datos.length === 0
   ) {
-
     throw fallo(
       400,
       "Debe agregar al menos un artículo al pedido."
     );
-
   }
-
   if (datos.length > 100) {
-
     throw fallo(
       400,
       "El pedido no puede contener más de 100 artículos."
     );
-
   }
 
   const articulos = [];
-
   for (const datosArticulo of datos) {
-
     const articulo =
       await prepararArticuloPedido(
         datosArticulo,
         session
       );
-
     articulos.push(articulo);
-
   }
-
   return articulos;
-
 }
 
 // =============================================
@@ -635,18 +578,13 @@ async function prepararArticulosPedido(
 // =============================================
 
 function validarArticulosParaEnvio(pedido) {
-
   if (!pedido.articulos?.length) {
-
     throw fallo(
       400,
       "El pedido no contiene artículos."
     );
-
   }
-
   for (const articulo of pedido.articulos) {
-
     validarCantidadesArticulo(articulo);
 
     // Los manteles deben tener sus medidas
@@ -1463,6 +1401,14 @@ export async function modificarPedido(req, res) {
             throw fallo(409, `Retire primero las fotografías de ${existente.descripcion} antes de eliminar el artículo.`);
           }
         }
+        if (
+        pedido.fotografias.length > 0 &&
+        !nuevosArticulos.some(a =>
+        ["ORNAMENTOS", "MANUALIDADES"].includes(a.categoria)
+      )
+      ) {
+        throw fallo(409, "Retire primero las fotografías generales del pedido.");
+      }
         pedido.articulos = nuevosArticulos;
       }
       // ACTUALIZAR REVISIÓN E HISTORIAL
@@ -1637,37 +1583,40 @@ export async function enviarPedidoMonasterio(
         pedido,
         true
       )
-
     });
-
   } catch (error) {
-
     return responderErrorPedido(
       res,
       error
     );
-
   }
-
 }
 // =============================================
 // LOCALIZAR FOTOGRAFÍAS DEL PEDIDO
 // =============================================
+function validarFotografiasReferencia(pedido, articuloId) {
+  const permitidas = ["ORNAMENTOS", "MANUALIDADES"];
+  if (articuloId) {
+    const articulo = buscarArticuloPedido(pedido, articuloId);
+    if (!permitidas.includes(articulo.categoria)) {
+      throw fallo(400, "Esta categoría no admite fotografías de referencia.");
+    }
+  } else if (!pedido.articulos.some(a => permitidas.includes(a.categoria))) {
+    throw fallo(400, "Solo los ornamentos y manualidades admiten fotografías de referencia.");
+  }
+}
 
 function destinoFotografias(
   pedido,
   articuloId
 ) {
-
   if (!articuloId) {
     return pedido;
   }
-
   return buscarArticuloPedido(
     pedido,
     articuloId
   );
-
 }
 
 // =============================================
@@ -1721,6 +1670,7 @@ export async function agregarFotografiasPedido(
       );
 
     comprobarPedidoSinEnviar(existente);
+    validarFotografiasReferencia(existente, articuloId);
 
     const destinoInicial =
       destinoFotografias(
@@ -1777,6 +1727,7 @@ export async function agregarFotografiasPedido(
           );
 
         comprobarPedidoSinEnviar(pedido);
+        validarFotografiasReferencia(existente, articuloId);
 
         const destino =
           destinoFotografias(
