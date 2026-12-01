@@ -15,12 +15,47 @@ const router = express.Router();
 
 router.use(protegerMoneda);
 
+async function validarBinance(datos, session, excluirId = null) {
+  const monto = Number(datos.binanceUSDT ?? 0);
+  const referencia = String(datos.referenciaBinance ?? "").trim();
+  const tasa = Number(datos.tasaUSDT ?? 1);
+
+  if (!Number.isFinite(monto) || monto < 0) {
+    throw fallo(400, "Importe de Binance inválido.");
+  }
+  if (monto === 0) return;
+
+  if (datos.operacion === "VUELTOS") {
+    throw fallo(400, "No se permiten vueltos en USDT.");
+  }
+  if (!referencia) {
+    throw fallo(400, "Debe ingresar la referencia de Binance.");
+  }
+  if (tasa !== 1) {
+    throw fallo(400, "La tasa de USDT debe ser 1.");
+  }
+
+  const filtro = {
+    referenciaBinance: referencia,
+    binanceUSDT: { $gt: 0 }
+  };
+
+  if (excluirId) filtro._id = { $ne: excluirId };
+
+  const duplicado = await Moneda.exists(filtro).session(session);
+
+  if (duplicado) {
+    throw fallo(409, "Esta referencia de Binance ya está registrada.");
+  }
+}
+
 // =====================================================
 // REGISTRAR MOVIMIENTO
 // =====================================================
 router.post("/", async (req, res) => {
   try {
     const nuevo = new Moneda(req.body);
+    await validarBinance(nuevo, req.cajaMongo);
 
     await nuevo.save({
       session: req.cajaMongo
@@ -32,6 +67,7 @@ router.post("/", async (req, res) => {
       moneda: nuevo
     });
   } catch (error) {
+    if (error.estado) return responderFallo(res, error);
     let mensaje = "Error en el servidor";
 
     if (error?.errors?.fecha?.kind === "required") {
@@ -212,7 +248,8 @@ router.get("/referencia/:ref", async (req, res) => {
         { "referencia-P": ref },
         { "referencia-TBs": ref },
         { "referencia-PMBs": ref },
-        { "referencia-Z": ref }
+        { "referencia-Z": ref },
+        { "referenciaBinance": ref }
       ]
     }).session(req.cajaMongo);
 
@@ -307,11 +344,17 @@ router.put("/:id", async (req, res) => {
           "No puede cambiar el tipo de un abono de crédito."
       });
     }
+    await validarBinance(
+      { ...original.toObject(), ...req.body },
+      req.cajaMongo,
+      original._id
+    );
     const actualizado = await Moneda.findByIdAndUpdate(
       req.params.id,
       req.body,
       {
-        new: true
+        new: true,
+        runValidators: true        
       }
     ).session(req.cajaMongo);
 
@@ -326,6 +369,9 @@ router.put("/:id", async (req, res) => {
       ok: true,
       moneda: actualizado
     });
+  
+    if (error.estado) return responderFallo(res, error);
+
   } catch (error) {
     return res.status(500).json({
       ok: false,

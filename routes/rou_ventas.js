@@ -303,6 +303,7 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
             pagomovilBs: 0,
             efectivoD: 0,
             zelle: 0,
+            binanceUSDT: 0,
             vueltoP: 0,
             vueltoBs: 0,
             vueltoD: 0
@@ -341,7 +342,10 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
 
         info.totales.zelle +=
           Number(mov.zelle || 0);
-      }
+
+        info.totales.binanceUSDT +=
+          Number(mov.binanceUSDT || 0);
+        }
 
       // Los vueltos ya están guardados negativos.
       if (mov.operacion === "VUELTOS") {
@@ -367,6 +371,7 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
       totalPagomovilBs: 0,
       totalEfectivoD: 0,
       totalZelle: 0,
+      totalBinanceUSDT: 0,
       totalVueltoP: 0,
       totalVueltoBs: 0,
       totalVueltoD: 0
@@ -473,6 +478,9 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
 
       totalesGlobales.totalZelle +=
         t.zelle;
+      
+      totalesGlobales.totalBinanceUSDT +=
+        t.binanceUSDT;
 
       totalesGlobales.totalVueltoP +=
         t.vueltoP;
