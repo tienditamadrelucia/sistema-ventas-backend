@@ -65,7 +65,7 @@ const ArticuloPedidoSchema = new Schema({
   // COMIDAS
   tipoCarne: {
     type: String,
-    enum: ["", "PERNIL", "GALLINA"],
+    enum: ["", "PERNIL", "GALLINA", "NO APLICA"],
     default: ""
   },
   presentacion: {

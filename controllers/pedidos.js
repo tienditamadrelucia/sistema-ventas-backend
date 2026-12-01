@@ -506,7 +506,7 @@ async function prepararArticuloPedido(
     ) {
       articulo.tipoCarne = opcionPedido(
         datos.tipoCarne,
-        ["PERNIL", "GALLINA"],
+        ["PERNIL", "GALLINA", "NO APLICA"],
         "Debe seleccionar pernil o gallina."
       );
     }
@@ -641,7 +641,7 @@ function validarArticulosParaEnvio(pedido) {
       ["COMBO", "EMPLATADO"].includes(
         articulo.tipoFormulario
       ) &&
-      !["PERNIL", "GALLINA"].includes(
+      !["PERNIL", "GALLINA", "NO APLICA"].includes(
         articulo.tipoCarne
       )
     ) {
