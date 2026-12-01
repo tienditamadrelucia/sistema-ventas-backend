@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import Pedido from "../models/Pedido.js";
 import Producto from "../models/Producto.js";
 import EnvioPedido from "../models/EnvioPedido.js";
-
+import Cliente from "../models/Cliente.js";
 import {
   fallo,
   comprobarAcceso
@@ -797,202 +797,89 @@ export async function productosParaPedidos(
 
 }
 
+// DATOS DEL CLIENTE DEL PEDIDO
+async function prepararClientePedido(datos, session) {
+  if (datos.clienteId) {
+    validarIdPedido(datos.clienteId);
+    const cliente = await Cliente.findById(datos.clienteId)
+      .session(session || null)
+      .lean();
+    if (!cliente) throw fallo(404, "El cliente seleccionado no existe.");
+    return {
+      clienteId: cliente._id,
+      cliente: textoPedido(cliente.nombreCompleto, 200, true),
+      telefono: textoPedido(datos.telefono ?? cliente.telefono, 50)
+    };
+  }
+  return {
+    clienteId: null,
+    cliente: textoPedido(datos.cliente, 200, true),
+    telefono: textoPedido(datos.telefono, 50)
+  };
+}
+
 // =============================================
 // REGISTRAR UN PEDIDO NUEVO
 // =============================================
 
-export async function crearPedido(
-  req,
-  res
-) {
-
+export async function crearPedido(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
+    const responsable = responsablePedido(req, TIENDITA);
     const datos = req.body || {};
-
-    // -----------------------------------------
-    // VALIDAR DATOS DEL CLIENTE
-    // -----------------------------------------
-
-    const cliente = textoPedido(
-      datos.cliente,
-      200,
-      true
-    );
-
-    const telefono = textoPedido(
-      datos.telefono,
-      50
-    );
-
-    const observaciones = textoPedido(
-      datos.observaciones,
-      3000
-    );
-
-    // -----------------------------------------
-    // VALIDAR FECHA Y HORA DE ENTREGA
-    // -----------------------------------------
-
-    const fechaEntrega = fechaHoraVenezuela(
-
-      datos.fechaEntrega,
-
-      datos.horaEntrega
-
-    );
-
+    const observaciones = textoPedido(datos.observaciones, 3000);
+    const fechaEntrega = fechaHoraVenezuela(datos.fechaEntrega, datos.horaEntrega);
     if (fechaEntrega.getTime() <= Date.now()) {
-
-      throw fallo(
-
-        400,
-
-        "La fecha y hora de entrega deben " +
-        "ser posteriores al momento actual."
-
-      );
-
+      throw fallo(400, "La fecha y hora de entrega deben ser posteriores al momento actual.");
     }
-
-    // -----------------------------------------
-    // GUARDAR MEDIANTE TRANSACCIÓN
-    // -----------------------------------------
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const articulos =
-          await prepararArticulosPedido(
-
-            datos.articulos,
-
-            session
-
-          );
-
-        const numero =
-          await siguienteNumeroPedido(
-            session
-          );
-
-        const nuevoPedido = new Pedido({
-
-          numero,
-
-          sedeOrigen: TIENDITA,
-
-          sedePreparacion: MONASTERIO,
-
-          cliente,
-
-          telefono,
-
-          fechaPedido: new Date(),
-
-          fechaEntrega,
-
-          responsableRegistro: responsable,
-
-          estado: "SIN_ENVIAR",
-
-          articulos,
-
-          observaciones,
-
-          fotografias: [],
-
-          revision: 1,
-
-          revisionConfirmadaMonasterio: 0,
-
-          modificacionPendiente: false,
-
-          historial: []
-
-        });
-
-        // -------------------------------------
-        // REGISTRAR HISTORIAL INICIAL
-        // -------------------------------------
-
-        registrarHistorialPedido(
-
-          nuevoPedido,
-
-          {
-
-            accion: "REGISTRO_PEDIDO",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            estadoAnterior: "",
-
-            estadoNuevo: "SIN_ENVIAR",
-
-            observaciones:
-              "Pedido registrado en la Tiendita."
-
-          }
-
-        );
-
-        await nuevoPedido.save({
-          session
-        });
-
-        return nuevoPedido.toObject();
-
-      }
-
-    );
-
-    return res.status(201).json({
-
-      ok: true,
-
-      mensaje:
-        "Pedido registrado correctamente. " +
-        "Pendiente de enviar al Monasterio.",
-
-      pedido: {
-
-        ...pedido,
-
-        numeroFormateado:
-          "PED-" +
-          String(pedido.numero).padStart(6, "0"),
-
-        fechaEntregaTexto:
-          mostrarFechaPedido(
-            pedido.fechaEntrega
-          ),
-
-        semaforo:
-          semaforoPedido(pedido)
-
-      }
-
+    const pedido = await transaccionPedido(async session => {
+      const datosCliente = await prepararClientePedido(datos, session);
+      const articulos = await prepararArticulosPedido(datos.articulos, session);
+      const numero = await siguienteNumeroPedido(session);
+      const nuevoPedido = new Pedido({
+        numero,
+        sedeOrigen: TIENDITA,
+        sedePreparacion: MONASTERIO,
+        clienteId: datosCliente.clienteId,
+        cliente: datosCliente.cliente,
+        telefono: datosCliente.telefono,
+        fechaPedido: new Date(),
+        fechaEntrega,
+        responsableRegistro: responsable,
+        estado: "SIN_ENVIAR",
+        articulos,
+        observaciones,
+        fotografias: [],
+        revision: 1,
+        revisionConfirmadaMonasterio: 0,
+        modificacionPendiente: false,
+        historial: []
+      });
+      registrarHistorialPedido(nuevoPedido, {
+        accion: "REGISTRO_PEDIDO",
+        sede: TIENDITA,
+        responsable,
+        estadoAnterior: "",
+        estadoNuevo: "SIN_ENVIAR",
+        observaciones: "Pedido registrado en la Tiendita."
+      });
+      await nuevoPedido.save({ session });
+      return nuevoPedido.toObject();
     });
-
+    return res.status(201).json({
+      ok: true,
+      mensaje: "Pedido registrado correctamente. Pendiente de enviar al Monasterio.",
+      pedido: {
+        ...pedido,
+        numeroFormateado: "PED-" + String(pedido.numero).padStart(6, "0"),
+        fechaEntregaTexto: mostrarFechaPedido(pedido.fechaEntrega),
+        semaforo: semaforoPedido(pedido)
+      }
+    });
   } catch (error) {
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
+
 // =============================================
 // PREPARAR FOTOGRAFÍAS PARA CONSULTA
 // =============================================
@@ -1475,334 +1362,145 @@ export async function consultarPedido(
 // MODIFICAR PEDIDO SIN ENVIAR
 // =============================================
 
-export async function modificarPedido(
-  req,
-  res
-) {
-
+export async function modificarPedido(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
+    const responsable = responsablePedido(req, TIENDITA);
     const datos = req.body || {};
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoSinEnviar(pedido);
-
-        // Evitar modificaciones desde
-        // formularios desactualizados.
-
-        if (
-          !Number.isSafeInteger(datos.revision) ||
-          datos.revision !== pedido.revision
-        ) {
-
-          throw fallo(
-            409,
-            "El pedido fue modificado. " +
-            "Actualice la información antes de continuar."
-          );
-
-        }
-
-        const anterior = {
-
-          cliente: pedido.cliente,
-
-          telefono: pedido.telefono,
-
-          fechaEntrega: pedido.fechaEntrega,
-
-          observaciones: pedido.observaciones,
-
-          articulos: pedido.articulos.map(
-            articulo => articulo.toObject()
-          )
-
-        };
-
-        // -------------------------------------
-        // DATOS DEL CLIENTE
-        // -------------------------------------
-
-        if (datos.cliente !== undefined) {
-
-          pedido.cliente = textoPedido(
-            datos.cliente,
-            200,
-            true
-          );
-
-        }
-
-        if (datos.telefono !== undefined) {
-
-          pedido.telefono = textoPedido(
-            datos.telefono,
-            50
-          );
-
-        }
-
-        // -------------------------------------
-        // FECHA Y HORA DE ENTREGA
-        // -------------------------------------
-
-        if (
-          datos.fechaEntrega !== undefined ||
-          datos.horaEntrega !== undefined
-        ) {
-
-          const fechaEntrega =
-            fechaHoraVenezuela(
-
-              datos.fechaEntrega,
-
-              datos.horaEntrega
-
-            );
-
-          if (
-            fechaEntrega.getTime() <= Date.now()
-          ) {
-
-            throw fallo(
-              400,
-              "La fecha y hora de entrega deben " +
-              "ser posteriores al momento actual."
-            );
-
-          }
-
-          pedido.fechaEntrega = fechaEntrega;
-
-        }
-
-        // -------------------------------------
-        // OBSERVACIONES
-        // -------------------------------------
-
-        if (
-          datos.observaciones !== undefined
-        ) {
-
-          pedido.observaciones = textoPedido(
-            datos.observaciones,
-            3000
-          );
-
-        }
-
-        // -------------------------------------
-        // MODIFICAR ARTÍCULOS
-        // -------------------------------------
-
-        if (datos.articulos !== undefined) {
-
-          const nuevosArticulos =
-            await prepararArticulosPedido(
-              datos.articulos,
-              session
-            );
-
-          const identificadores = new Set();
-
-          for (
-            let i = 0;
-            i < nuevosArticulos.length;
-            i++
-          ) {
-
-            const datosArticulo =
-              datos.articulos[i];
-
-            const nuevo =
-              nuevosArticulos[i];
-
-            if (datosArticulo._id) {
-
-              validarIdPedido(
-                datosArticulo._id
-              );
-
-              const id = String(
-                datosArticulo._id
-              );
-
-              if (identificadores.has(id)) {
-
-                throw fallo(
-                  400,
-                  "Hay artículos duplicados."
-                );
-
-              }
-
-              identificadores.add(id);
-
-              const existente =
-                buscarArticuloPedido(
-                  pedido,
-                  id
-                );
-
-              if (
-                String(existente.productoId) !==
-                String(nuevo.productoId)
-              ) {
-
-                throw fallo(
-                  400,
-                  "Para cambiar el producto, " +
-                  "elimine la fila y agregue otra."
-                );
-
-              }
-
-              // Conservar el identificador
-              // y las fotografías existentes.
-
-              nuevo._id = existente._id;
-
-              nuevo.fotografias =
-                existente.fotografias.map(
-                  foto => foto.toObject()
-                );
-
-            }
-
-          }
-
-          // Evitar eliminar accidentalmente
-          // artículos con fotografías.
-
-          for (
-            const existente of pedido.articulos
-          ) {
-
-            if (
-              !identificadores.has(
-                String(existente._id)
-              ) &&
-              existente.fotografias.length > 0
-            ) {
-
-              throw fallo(
-                409,
-                "Retire primero las fotografías " +
-                `de ${existente.descripcion} ` +
-                "antes de eliminar el artículo."
-              );
-
-            }
-
-          }
-
-          pedido.articulos = nuevosArticulos;
-
-        }
-
-        // -------------------------------------
-        // ACTUALIZAR REVISIÓN
-        // -------------------------------------
-
-        pedido.revision += 1;
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: "MODIFICACION_BORRADOR",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            estadoAnterior: "SIN_ENVIAR",
-
-            estadoNuevo: "SIN_ENVIAR",
-
-            observaciones:
-              "Pedido modificado antes de su envío.",
-
-            cambios: {
-
-              anterior,
-
-              nuevo: {
-
-                cliente: pedido.cliente,
-
-                telefono: pedido.telefono,
-
-                fechaEntrega:
-                  pedido.fechaEntrega,
-
-                observaciones:
-                  pedido.observaciones,
-
-                articulos:
-                  pedido.articulos.map(
-                    articulo =>
-                      articulo.toObject()
-                  )
-
-              }
-
-            }
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return pedido.toObject();
-
+    const pedido = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarPedidoSinEnviar(pedido);
+      // CONTROL DE REVISIONES
+      if (
+        !Number.isSafeInteger(datos.revision) ||
+        datos.revision !== pedido.revision
+      ) {
+        throw fallo(409, "El pedido fue modificado. Actualice la información antes de continuar.");
       }
-
-    );
-
-    return res.json({
-
-      ok: true,
-
-      mensaje:
-        "Pedido actualizado correctamente.",
-
-      pedido: pedidoParaConsulta(
-        pedido,
-        true
-      )
-
+      const anterior = {
+        clienteId: pedido.clienteId,
+        cliente: pedido.cliente,
+        telefono: pedido.telefono,
+        fechaEntrega: pedido.fechaEntrega,
+        observaciones: pedido.observaciones,
+        articulos: pedido.articulos.map(articulo => articulo.toObject())
+      };
+      // DATOS DEL CLIENTE
+      if (datos.clienteId !== undefined) {
+        const datosCliente = await prepararClientePedido({
+          clienteId: datos.clienteId,
+          cliente: datos.cliente ?? pedido.cliente,
+          telefono: datos.telefono
+        }, session);
+        pedido.clienteId = datosCliente.clienteId;
+        pedido.cliente = datosCliente.cliente;
+        pedido.telefono = datosCliente.telefono;
+      } else {
+        if (datos.cliente !== undefined) {
+          if (pedido.clienteId) {
+            const nombre = textoPedido(datos.cliente, 200, true);
+            if (nombre !== pedido.cliente) {
+              throw fallo(400, "Seleccione otro cliente o cambie a cliente ocasional.");
+            }
+          } else {
+            pedido.cliente = textoPedido(datos.cliente, 200, true);
+          }
+        }
+        if (datos.telefono !== undefined) {
+          pedido.telefono = textoPedido(datos.telefono, 50);
+        }
+      }
+      // FECHA Y HORA DE ENTREGA
+      if (
+        datos.fechaEntrega !== undefined ||
+        datos.horaEntrega !== undefined
+      ) {
+        const fechaEntrega = fechaHoraVenezuela(
+          datos.fechaEntrega,
+          datos.horaEntrega
+        );
+        if (fechaEntrega.getTime() <= Date.now()) {
+          throw fallo(400, "La fecha y hora de entrega deben ser posteriores al momento actual.");
+        }
+        pedido.fechaEntrega = fechaEntrega;
+      }
+      // OBSERVACIONES
+      if (datos.observaciones !== undefined) {
+        pedido.observaciones = textoPedido(datos.observaciones, 3000);
+      }
+      // MODIFICAR ARTÍCULOS
+      if (datos.articulos !== undefined) {
+        const nuevosArticulos = await prepararArticulosPedido(
+          datos.articulos, session
+        );
+        const identificadores = new Set();
+        for (let i = 0; i < nuevosArticulos.length; i++) {
+          const datosArticulo = datos.articulos[i];
+          const nuevo = nuevosArticulos[i];
+          if (datosArticulo._id) {
+            validarIdPedido(datosArticulo._id);
+            const id = String(datosArticulo._id);
+            if (identificadores.has(id)) {
+              throw fallo(400, "Hay artículos duplicados.");
+            }
+            identificadores.add(id);
+            const existente = buscarArticuloPedido(pedido, id);
+            if (String(existente.productoId) !== String(nuevo.productoId)) {
+              throw fallo(400, "Para cambiar el producto, elimine la fila y agregue otra.");
+            }
+            // CONSERVAR IDENTIFICADOR Y FOTOGRAFÍAS
+            nuevo._id = existente._id;
+            nuevo.fotografias = existente.fotografias.map(
+              foto => foto.toObject()
+            );
+          }
+        }
+        // PROTEGER ARTÍCULOS CON FOTOGRAFÍAS
+        for (const existente of pedido.articulos) {
+          if (
+            !identificadores.has(String(existente._id)) &&
+            existente.fotografias.length > 0
+          ) {
+            throw fallo(409, `Retire primero las fotografías de ${existente.descripcion} antes de eliminar el artículo.`);
+          }
+        }
+        pedido.articulos = nuevosArticulos;
+      }
+      // ACTUALIZAR REVISIÓN E HISTORIAL
+      pedido.revision += 1;
+      registrarHistorialPedido(pedido, {
+        accion: "MODIFICACION_BORRADOR",
+        sede: TIENDITA,
+        responsable,
+        estadoAnterior: "SIN_ENVIAR",
+        estadoNuevo: "SIN_ENVIAR",
+        observaciones: "Pedido modificado antes de su envío.",
+        cambios: {
+          anterior,
+          nuevo: {
+            clienteId: pedido.clienteId,
+            cliente: pedido.cliente,
+            telefono: pedido.telefono,
+            fechaEntrega: pedido.fechaEntrega,
+            observaciones: pedido.observaciones,
+            articulos: pedido.articulos.map(
+              articulo => articulo.toObject()
+            )
+          }
+        }
+      });
+      await pedido.save({ session });
+      return pedido.toObject();
     });
-
+    return res.json({
+      ok: true,
+      mensaje: "Pedido actualizado correctamente.",
+      pedido: pedidoParaConsulta(pedido, true)
+    });
   } catch (error) {
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
+
 
 // =============================================
 // ENVIAR PEDIDO AL MONASTERIO

@@ -1,6 +1,8 @@
 import express from "express";
 import Cliente from "../models/Cliente.js"; // Asegúrate que esta ruta sea la correcta
 import ventas from "../models/dbVentas.js";
+import Pedido from "../models/Pedido.js";
+import { autenticar, comprobarAcceso } from "../utils/controlCaja.js";
 
 const router = express.Router();
 
@@ -21,6 +23,41 @@ router.post("/", async (req, res) => {
   } catch (error) {
     console.error("Error guardando cliente:", error);
     res.status(500).json({ ok: false, error: "Error guardando cliente" });
+  }
+});
+
+// BUSCAR CLIENTES PARA PEDIDOS
+router.get("/buscar-pedidos", autenticar, async (req, res) => {
+  try {
+    comprobarAcceso(req, "TIENDITA");
+    const texto = String(req.query.buscar || "").trim();
+    if (texto.length < 2) {
+      return res.json({ ok: true, clientes: [] });
+    }
+    if (texto.length > 100) {
+      return res.status(400).json({
+        ok: false, mensaje: "Texto de búsqueda demasiado largo."
+      });
+    }
+    const seguro = texto.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const expresion = new RegExp(seguro, "i");
+    const clientes = await Cliente.find({
+      $or: [
+        { nombreCompleto: expresion },
+        { identificacion: expresion },
+        { telefono: expresion }
+      ]
+    })
+      .select("identificacion nombreCompleto telefono direccion")
+      .sort({ nombreCompleto: 1 })
+      .limit(30)
+      .lean();
+    return res.json({ ok: true, clientes });
+  } catch (error) {
+    return res.status(error.estado || 500).json({
+      ok: false,
+      mensaje: error.message || "Error buscando clientes."
+    });
   }
 });
 
@@ -125,6 +162,15 @@ router.delete("/:id", async (req, res) => {
         error: "No se puede eliminar el cliente porque tiene ventas asociadas"
       });
     }
+
+    // VALIDAR SI TIENE PEDIDOS ASOCIADOS
+  const tienePedidos = await Pedido.exists({ clienteId: id });
+  if (tienePedidos) {
+    return res.status(400).json({
+      ok: false,
+      error: "No se puede eliminar el cliente porque tiene pedidos asociados"
+    });
+  }
 
     // 🟢 SI NO TIENE VENTAS → ELIMINAR
     await Cliente.findByIdAndDelete(id);
