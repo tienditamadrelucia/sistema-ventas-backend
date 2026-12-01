@@ -45,6 +45,7 @@ import {
 } from "./utils/inventarioHuevos.js";
 import documentosInventarioRoutes from "./routes/documentosInventario.js";
 import cierreInventarioRoutes from "./routes/cierreInventario.js";
+import pedidosRoutes from "./routes/rou_pedidos.js";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -146,7 +147,8 @@ app.get("/api/ping", (req, res) => {
     app.use("/api/envios-lote", enviosLoteRoutes);
     app.use("/api/huevos", huevosRoutes);
     app.use("/api/documentos-inventario", documentosInventarioRoutes);
-    app.use("/api/cierre-inventario", cierreInventarioRoutes);
+    app.use("/api/cierre-inventario", cierreInventarioRoutes);    
+    app.use("/api/pedidos", pedidosRoutes);
 
     // ⭐ 4. MANEJO GLOBAL DE ERRORES
     app.use((err, req, res, next) => {

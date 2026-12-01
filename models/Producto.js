@@ -32,17 +32,6 @@ const ProductoSchema = new mongoose.Schema({
 
   // -----------------------------------------
   // PARTICIPACIÓN ENTRE SEDES
-  //
-  // Ejemplos:
-  //
-  // TIENDITA vende pollo:
-  // beneficiarioParticipacion = MONASTERIO
-  //
-  // MONASTERIO vende pollo:
-  // beneficiarioParticipacion = TIENDITA
-  //
-  // La participación se genera AL VENDER,
-  // no cuando el producto ingresa al inventario.
   // -----------------------------------------
 
   generaParticipacion: {
@@ -68,10 +57,44 @@ const ProductoSchema = new mongoose.Schema({
   },
 
   actividadProductiva: {
-  type: mongoose.Schema.Types.ObjectId,
-  ref: "ActividadProductiva",
-  default: null
-}
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "ActividadProductiva",
+    default: null
+  },
+
+  // =========================================
+  // CONFIGURACIÓN PARA PEDIDOS
+  // =========================================
+
+  disponibleParaPedidos: {
+    type: Boolean,
+    default: false
+  },
+
+  categoriaPedido: {
+    type: String,
+    enum: [
+      "NINGUNA",
+      "ORNAMENTOS",
+      "MANUALIDADES",
+      "GRANJA",
+      "COMIDAS"
+    ],
+    default: "NINGUNA"
+  },
+
+  tipoFormularioPedido: {
+    type: String,
+    enum: [
+      "GENERAL",
+      "ORNAMENTO",
+      "MANTEL",
+      "COMBO",
+      "EMPLATADO",
+      "PONCHE"
+    ],
+    default: "GENERAL"
+  }
 
 });
 

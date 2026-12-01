@@ -1,0 +1,86 @@
+import express from "express";
+import { autenticar } from "../utils/controlCaja.js";
+import { recibirFotografiasPedido } from "../utils/fotografiasPedidos.js";
+import {
+  productosParaPedidos,
+  crearPedido,
+  listarPedidos,
+  consultarPedido,
+  modificarPedido,
+  enviarPedidoMonasterio,
+  agregarFotografiasPedido,
+  retirarFotografiaPedido,
+  recibirPedidoMonasterio,
+  iniciarElaboracionPedido,
+  registrarPreparacionPedido,
+  despacharPedidoTiendita,
+  recibirDespachoTiendita,
+  entregarPedidoCliente,
+  alertasPedidos,
+  cancelarPedido,
+  corregirPreparacionPedido,
+  conciliarDespachoPedido
+} from "../controllers/pedidos.js";
+
+const router = express.Router();
+
+// Todas las operaciones requieren sesión.
+router.use(autenticar);
+
+// CONSULTAS GENERALES
+router.get("/productos", productosParaPedidos);
+router.get("/alertas", alertasPedidos);
+router.get("/", listarPedidos);
+router.get("/:id", consultarPedido);
+
+// REGISTRO Y MODIFICACIÓN
+router.post("/", crearPedido);
+router.put("/:id", modificarPedido);
+
+// FOTOGRAFÍAS DE REFERENCIA
+router.post(
+  "/:id/fotografias",
+  recibirFotografiasPedido,
+  agregarFotografiasPedido
+);
+router.delete(
+  "/:id/fotografias/:fotografiaId",
+  retirarFotografiaPedido
+);
+
+// ENVÍO Y RECEPCIÓN EN EL MONASTERIO
+router.post("/:id/enviar-monasterio", enviarPedidoMonasterio);
+router.post("/:id/recibir-monasterio", recibirPedidoMonasterio);
+
+// ELABORACIÓN Y PREPARACIÓN
+router.post("/:id/iniciar-elaboracion", iniciarElaboracionPedido);
+router.post("/:id/preparacion", registrarPreparacionPedido);
+router.put("/:id/preparacion", corregirPreparacionPedido);
+
+// DESPACHOS HACIA LA TIENDITA
+router.post(
+  "/:id/despachos",
+  recibirFotografiasPedido,
+  despacharPedidoTiendita
+);
+
+// RECEPCIÓN DE DESPACHOS EN TIENDITA
+router.post(
+  "/:id/despachos/:envioId/recepcion",
+  recibirFotografiasPedido,
+  recibirDespachoTiendita
+);
+
+// CONCILIACIÓN DE DESPACHOS
+router.post(
+  "/:id/despachos/:envioId/conciliacion",
+  conciliarDespachoPedido
+);
+
+// ENTREGA AL CLIENTE
+router.post("/:id/entrega", entregarPedidoCliente);
+
+// CANCELACIÓN
+router.post("/:id/cancelar", cancelarPedido);
+
+export default router;
