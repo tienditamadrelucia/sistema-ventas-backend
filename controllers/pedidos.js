@@ -3493,65 +3493,35 @@ export async function recibirDespachoTiendita(
           // -----------------------------------
           // REGISTRAR DIFERENCIAS
           // -----------------------------------
-
           if (recibido.diferencia > 0) {
-
             novedades.push(
-
               `${recibido.descripcion}: ` +
-
               `enviados ${recibido.cantidadEnviada}, ` +
-
               `recibidos ${recibido.cantidadRecibida}. ` +
-
               `Diferencia: ${recibido.diferencia}. ` +
-
               recibido.observaciones
-
-            );
-
-          } else if (recibido.observaciones) {
-
-            novedades.push(
-
-              `${recibido.descripcion}: ` +
-
-              recibido.observaciones
-
-            );
-
+            );        
           }
-
         }
 
         // -------------------------------------
         // ACTUALIZAR REGISTRO DEL ENVÍO
         // -------------------------------------
-
         envio.fechaRecepcion =
           fechaRecepcion;
-
         envio.responsableRecepcion =
           responsable;
-
         envio.fotografiasRecepcion =
           fotografias;
-
         envio.observacionesRecepcion =
           observaciones;
-
         envio.tieneNovedades =
           novedades.length > 0;
-
         envio.novedades =
           novedades.join("\n");
-
         envio.estado = envio.tieneNovedades
-
           ? "RECIBIDO_CON_NOVEDADES"
-
           : "RECIBIDO";
-
         await envio.save({
           session
         });
