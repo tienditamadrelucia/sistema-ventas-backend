@@ -2568,6 +2568,265 @@ export async function guardarGastoHuevos(req, session) {
   };
 }
 
+// CORREGIR FECHA DE UN GASTO DE PRODUCCIÓN
+// SOLO ADMINISTRADOR
+export async function corregirFechaGastoHuevos(req, session) {
+  administrador(req);
+  comprobarAcceso(req, "MONASTERIO");
+
+  const grupoId = id(req.body.grupoId);
+  const nuevaFecha = fecha(req.body.fecha);
+  const motivo = texto(req.body.motivo);
+
+  if (!motivo) {
+    throw fallo(
+      400,
+      "Indique el motivo de la corrección."
+    );
+  }
+
+  const gasto = await Gastos
+    .findById(id(req.params.id))
+    .session(session);
+
+  if (!gasto) {
+    throw fallo(404, "Gasto no encontrado.");
+  }
+
+  if (
+    (gasto.__v || 0) !== req.body.versionEsperada
+  ) {
+    throw fallo(
+      409,
+      "El gasto cambió. Actualice la lista."
+    );
+  }
+
+  const sede = gasto.sede || "TIENDITA";
+
+  comprobarAcceso(req, sede);
+
+  if (gasto.cierre === "S") {
+    throw fallo(
+      423,
+      "El gasto pertenece a un mes cerrado."
+    );
+  }
+
+  if (
+    gasto.compraReventa ||
+    gasto.clasificacion === "COMPRA_REVENTA"
+  ) {
+    throw fallo(
+      409,
+      "No puede corregir una compra para reventa desde esta opción."
+    );
+  }
+
+  const existeAsignacion = (
+    gasto.asignacionesGallinas || []
+  ).some(
+    asignacion =>
+      String(asignacion.grupoId) === grupoId
+  );
+
+  if (!existeAsignacion) {
+    throw fallo(
+      409,
+      "El gasto no está vinculado a este grupo."
+    );
+  }
+
+  const fechaAnterior = dia(gasto.fecha);
+
+  if (fechaAnterior === nuevaFecha) {
+    throw fallo(
+      400,
+      "La nueva fecha es igual a la fecha actual."
+    );
+  }
+
+  // VERIFICAR AMBAS FECHAS
+  const fechas = [
+    fechaAnterior,
+    nuevaFecha
+  ].sort();
+
+  for (const d of fechas) {
+    await abierto(d, sede, session);
+  }
+
+  const antes = gasto.toObject();
+
+  // MODIFICAR ÚNICAMENTE LA FECHA DEL GASTO
+  gasto.fecha = new Date(
+    `${nuevaFecha}T00:00:00.000Z`
+  );
+
+  gasto.increment();
+
+  await gasto.save({ session });
+
+  // CONSERVAR HISTORIAL DE LA CORRECCIÓN
+  await auditar(
+    req,
+    "CORREGIR_FECHA_GASTO",
+    gasto._id,
+    antes,
+    {
+      ...gasto.toObject(),
+      motivoCorreccion: motivo
+    },
+    session
+  );
+
+  return {
+    ok: true,
+    mensaje: "Fecha del gasto corregida correctamente.",
+    fechaAnterior,
+    nuevaFecha
+  };
+}
+
+// ELIMINAR GASTO DE PRODUCCIÓN
+// SOLO ADMINISTRADOR
+export async function eliminarGastoHuevos(req, session) {
+  administrador(req);
+  comprobarAcceso(req, "MONASTERIO");
+
+  const grupoId = id(req.body.grupoId);
+  const motivo = texto(req.body.motivo);
+
+  if (!motivo) {
+    throw fallo(
+      400,
+      "Indique el motivo de la eliminación."
+    );
+  }
+
+  if (req.body.confirmar !== true) {
+    throw fallo(
+      400,
+      "Debe confirmar la eliminación del gasto."
+    );
+  }
+
+  const gasto = await Gastos
+    .findById(id(req.params.id))
+    .session(session);
+
+  if (!gasto) {
+    throw fallo(404, "Gasto no encontrado.");
+  }
+
+  if (
+    (gasto.__v || 0) !== req.body.versionEsperada
+  ) {
+    throw fallo(
+      409,
+      "El gasto cambió. Actualice la lista."
+    );
+  }
+
+  const sede = gasto.sede || "TIENDITA";
+
+  comprobarAcceso(req, sede);
+
+  if (gasto.cierre === "S") {
+    throw fallo(
+      423,
+      "El gasto pertenece a un mes cerrado."
+    );
+  }
+
+  if (
+    gasto.compraReventa ||
+    gasto.clasificacion === "COMPRA_REVENTA"
+  ) {
+    throw fallo(
+      409,
+      "No puede eliminar una compra para reventa desde esta opción."
+    );
+  }
+
+  const gallinas = gasto.asignacionesGallinas || [];
+  const lotes = gasto.asignacionesLotes || [];
+
+  const existeAsignacion = gallinas.some(
+    asignacion =>
+      String(asignacion.grupoId) === grupoId
+  );
+
+  if (!existeAsignacion) {
+    throw fallo(
+      409,
+      "El gasto no está vinculado a este grupo."
+    );
+  }
+
+  // PROTEGER LAS DEMÁS ASIGNACIONES
+  if (gallinas.length !== 1 || lotes.length > 0) {
+    throw fallo(
+      409,
+      "El gasto tiene otras asignaciones de producción. Utilice Desvincular."
+    );
+  }
+
+  // PROTEGER GASTOS COMPARTIDOS
+  if (
+    gasto.clasificacion !== "COSTO_PRODUCCION" ||
+    Math.round(gallinas[0].montoAsignado * 100) !==
+      Math.round(gasto.monto * 100)
+  ) {
+    throw fallo(
+      409,
+      "El gasto no está asignado completamente a este grupo. Utilice Desvincular."
+    );
+  }
+
+  // COMPROBAR CIERRES DIARIOS Y MENSUALES
+  await abierto(
+    dia(gasto.fecha),
+    sede,
+    session
+  );
+
+  const antes = gasto.toObject();
+
+  const resultado = await Gastos
+    .deleteOne({
+      _id: gasto._id,
+      __v: gasto.__v,
+      cierre: { $ne: "S" }
+    })
+    .session(session);
+
+  if (resultado.deletedCount !== 1) {
+    throw fallo(
+      409,
+      "No se pudo eliminar el gasto. Actualice la lista."
+    );
+  }
+
+  // CONSERVAR EL REGISTRO EN LA AUDITORÍA
+  await auditar(
+    req,
+    "ELIMINAR_GASTO",
+    gasto._id,
+    antes,
+    {
+      eliminado: true,
+      motivoEliminacion: motivo
+    },
+    session
+  );
+
+  return {
+    ok: true,
+    mensaje: "Gasto eliminado correctamente."
+  };
+}
+
 // RETIRAR LA ASIGNACIÓN SIN BORRAR EL GASTO ORIGINAL
 export async function desvincularGastoHuevos(
   req,
