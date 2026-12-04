@@ -143,32 +143,32 @@ router.get("/", async (req, res) => {
   }
 });
 
-// GET REPORTE POR FECHAS
+// GET REPORTE POR FECHAS Y SEDE
 router.get("/reporte", async (req, res) => {
   try {
-    const { desde, hasta } = req.query;
+    const { desde, hasta, sede } = req.query;
     if (!desde || !hasta) {
-      return res.status(400).json({
-        ok: false,
-        mensaje: "Debe enviar fecha desde y hasta"
-      });
+      return res.status(400).json({ ok: false, mensaje: "Debe enviar fecha desde y hasta" });
     }
-    const inicio = new Date(desde);
-    const fin = new Date(hasta);
-    fin.setHours(23, 59, 59, 999);
-    const salidas = await dbSalidas
-      .find({
-        fecha: { $gte: inicio, $lte: fin }
-      })
-      .populate("productoId", "codigo descripcion categoria")
+    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
+      return res.status(400).json({ ok: false, mensaje: "Debe indicar una sede válida." });
+    }
+    const inicio = new Date(`${desde}T00:00:00.000Z`);
+    const fin = new Date(`${hasta}T23:59:59.999Z`);
+    if (!Number.isFinite(inicio.getTime()) || !Number.isFinite(fin.getTime()) || inicio > fin) {
+      return res.status(400).json({ ok: false, mensaje: "Período de fechas inválido." });
+    }
+    const salidas = await dbSalidas.find({
+      ...filtroPorSede(sede),
+      fecha: { $gte: inicio, $lte: fin }
+    })
+      .populate("productoId", "codigo descripcion categoria sede")
       .sort({ fecha: 1 });
     res.json(salidas);
   } catch (error) {
     console.error("Error en reporte de salidas:", error);
     res.status(500).json({
-      ok: false,
-      mensaje: "Error generando reporte de salidas",
-      detalle: error.message
+      ok: false, mensaje: "Error generando reporte de salidas", detalle: error.message
     });
   }
 });
@@ -362,7 +362,7 @@ router.put("/:id", protegerDocumentoInventario, protegerSalida, protegerMovimien
 // =====================================================
 // ELIMINAR SALIDAS COMUNES
 // =====================================================
-router.put("/:id", protegerDocumentoInventario, protegerSalida, protegerMovimientoHuevos, async (req, res) => {
+router.delete("/:id", protegerDocumentoInventario, protegerSalida, protegerMovimientoHuevos, async (req, res) => {
   try {
     const salida = await dbSalidas
       .findById(req.params.id)
