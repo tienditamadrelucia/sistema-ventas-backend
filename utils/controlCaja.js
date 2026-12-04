@@ -353,41 +353,20 @@ export function protegerEscrituras(
   };
 }
 
-export async function comprobarPeriodoTrasladado(
-  fecha,
-  sede,
-  session
-) {
-  const instante = new Date(
-    `${diaComercial(fecha)}T00:00:00.000Z`
-  );
-
-  const aplicado = await mongoose.connection.db
-    .collection("aperturasStockInventario")
-    .findOne(
-      {
-        sede,
-
-        fechaOrigen: {
-          $lte: instante
-        },
-
-        fechaBase: {
-          $gt: instante
-        }
-      },
-      {
-        session
-      }
-    );
-
+export async function comprobarPeriodoTrasladado(fecha,sede,session) {
+  validarSede(sede);
+  const instante = new Date(`${diaComercial(fecha)}T00:00:00.000Z`);
+  const db = mongoose.connection.db;
+  const cierre = await db.collection("cierresInventario").findOne({
+    sede,anio:instante.getUTCFullYear(),mes:instante.getUTCMonth()+1
+  },{session});
+  if (cierre) {
+    throw fallo(423,`El mes de ${instante.getUTCMonth()+1}/${instante.getUTCFullYear()} de ${sede} está cerrado. No se permiten cambios.`);
+  }
+  const aplicado = await db.collection("aperturasStockInventario").findOne({
+    sede,fechaOrigen:{$lte:instante},fechaBase:{$gt:instante}
+  },{session});
   if (aplicado) {
-    throw fallo(
-      423,
-      "Ese período ya fue trasladado a la apertura " +
-      "siguiente. Su corrección requiere conciliar " +
-      "la apertura; puede continuar con las ventas " +
-      "de noviembre."
-    );
+    throw fallo(423,"Este período ya fue trasladado a la apertura siguiente. No se permiten cambios sin conciliación.");
   }
 }

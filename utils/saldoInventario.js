@@ -58,6 +58,23 @@ export async function saldoInventario(
     });
   }
 
+  const cierres = await mongoose.connection.db
+  .collection("cierresInventario")
+  .find({sede,"detalles.productoId":producto._id},{session:session || undefined})
+  .toArray();
+for (const cierre of cierres) {
+  const detalle = cierre.detalles.find(fila =>
+    String(fila.productoId) === String(producto._id)
+  );
+  if (detalle) {
+    bases.push({
+      fecha:new Date(cierre.fechaFin),
+      stock:detalle.stockFinal,
+      origen:"CIERRE_MENSUAL"
+    });
+  }
+}
+
   const aplicables = bases
     .filter(base => !hasta || base.fecha <= hasta)
     .sort(

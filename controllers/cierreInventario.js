@@ -9,7 +9,8 @@ import Caja from "../models/dbCaja.js";
 import Inventario from "../models/dbInventario.js";
 import Ingresos from "../models/dbIngresos.js";
 import CierreInventario from "../models/CierreInventario.js";
-
+import { createHash } from "node:crypto";
+import { tocarDias } from "../utils/transaccionCaja.js";
 import {
   aperturaDesdeInventario
 } from "../utils/aperturaDesdeInventario.js";
@@ -368,12 +369,22 @@ export async function leerVistaPreviaCierreInventario(
         inventariosApertura
       );
 
-  const baseParaCalculo = anterior || {
-    detalles: apertura.bases.map(base => ({
-      productoId: base.productoId,
-      stockFinal: base.stockInicial
-    }))
-  };
+  const aperturasGuardadas = await mongoose.connection.db
+  .collection("aperturasStockInventario")
+  .find({sede,fechaBase:inicio},{session}).toArray();
+const basesConfirmadas = new Map(
+  (apertura?.bases || []).map(base => [
+    String(base.productoId),base.stockInicial
+  ])
+);
+for (const base of aperturasGuardadas) {
+  basesConfirmadas.set(String(base.productoId),base.stockInicial);
+}
+const baseParaCalculo = anterior || {
+  detalles:[...basesConfirmadas].map(([productoId,stockFinal]) => ({
+    productoId,stockFinal
+  }))
+};
 
   const entradas = await Entrada.find(filtroPeriodo)
     .select("productoId cantidad cierre")
@@ -475,7 +486,7 @@ export async function leerVistaPreviaCierreInventario(
 
   const observaciones = [];
 
-  if (!anterior && !apertura.bases.length) {
+  if (!anterior && !basesConfirmadas.size) {
     observaciones.push(
       "No se encontró una apertura válida en el " +
       "inventario físico del primer día del mes."
@@ -541,9 +552,7 @@ export async function leerVistaPreviaCierreInventario(
     fechaFin: fin,
     cierreAnteriorId: anterior?._id || null,
 
-    origenBase: anterior
-      ? "CIERRE_ANTERIOR"
-      : "INVENTARIO_FISICO",
+    origenBase: anterior ? "CIERRE_ANTERIOR" : "APERTURA_CONFIRMADA",
 
     aperturaInventario: apertura,
     documentosCerradosAnteriores,
@@ -617,5 +626,68 @@ export async function vistaPreviaCierreInventario(
         // Conservar el resultado de la consulta.
       }
     }
+  }
+}
+
+export async function confirmarCierreInventario(req,res) {
+  let session;
+  try {
+    if (req.usuarioCaja?.rol !== "ADMINISTRADOR") throw fallo(403,"Solo el administrador puede cerrar el mes.");
+    const {sede,anio,mes,claveOperacion,confirmar} = req.body;
+    comprobarAcceso(req,sede);
+    if (confirmar !== true) throw fallo(400,"Debe confirmar el cierre.");
+    if (typeof claveOperacion !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(claveOperacion)) throw fallo(400,"Clave de operación inválida.");
+    const periodo = periodoCierre(anio,mes);
+    session = await mongoose.connection.startSession();
+    let resultado;
+    await session.withTransaction(async () => {
+      const dias = [];
+      for (let d = new Date(periodo.inicio); d < periodo.fin; d.setUTCDate(d.getUTCDate()+1)) {
+        dias.push({fecha:d.toISOString().slice(0,10),sede});
+      }
+      await tocarDias(dias,session);
+      const datos = await leerVistaPreviaCierreInventario({
+        usuarioCaja:req.usuarioCaja,query:{sede,anio,mes}
+      },session);
+      if (datos.estado === "CERRADO") {
+        resultado = {ok:true,yaCerrado:true,mensaje:"Este mes ya está cerrado."};
+        return;
+      }
+      if (!datos.condicionesInventarioCumplidas || !datos.baseConfirmada) {
+        throw fallo(409,"Existen diferencias o productos sin apertura confirmada. Revise la vista previa.");
+      }
+      const firmaOperacion = createHash("sha256").update(JSON.stringify([sede,periodo.anio,periodo.mes,datos.detalles])).digest("hex");
+      const [cierre] = await CierreInventario.create([{
+        sede,anio:periodo.anio,mes:periodo.mes,
+        fechaInicio:periodo.inicio,fechaFin:periodo.fin,
+        fechaBaseStock:periodo.inicio,
+        origenBase:datos.origenBase,
+        cierreAnteriorId:datos.cierreAnteriorId,
+        observacionBase:datos.cierreAnteriorId ? "" : "Apertura respaldada por inventario.",
+        detalles:datos.detalles,
+        cerradoPor:req.usuarioCaja._id,
+        claveOperacion,firmaOperacion
+      }],{session});
+      const filtro = {
+        ...filtroSedeCierre(sede),
+        fecha:{$gte:periodo.inicio,$lt:periodo.fin}
+      };
+      for (const Modelo of [Entrada,Salida,Ventas,Gastos,Caja,Inventario,Ingresos]) {
+        await Modelo.updateMany(filtro,{$set:{cierre:"S"}},{session});
+      }
+      resultado = {ok:true,cierreId:cierre._id,productos:datos.detalles.length,mensaje:"Mes cerrado correctamente."};
+    },{
+      readConcern:{level:"snapshot"},
+      writeConcern:{w:"majority"},
+      readPreference:"primary"
+    });
+    return res.json(resultado);
+  } catch (error) {
+    console.error("Error cerrando inventario:",error);
+    return res.status(error.estado || 500).json({
+      ok:false,mensaje:error.estado ? error.message : "No se pudo confirmar el cierre."
+    });
+  } finally {
+    if (session) await session.endSession();
   }
 }

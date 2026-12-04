@@ -232,12 +232,7 @@ cierreSchema.pre("validate", function () {
   }
 
   for (const fila of this.detalles || []) {
-    const calculado =
-      fila.stockInicial +
-      fila.entradas -
-      fila.salidas -
-      fila.ventasContado -
-      fila.ventasCredito;
+    const calculado = fila.stockInicial + fila.entradas - fila.salidas - fila.ventasContado;
 
     if (
       !Number.isFinite(calculado) ||
