@@ -15,18 +15,13 @@ import {
 } from "../utils/numeracionPedidos.js";
 
 import {
-  responsablePedido,
-  validarIdPedido,
-  cantidadPedido,
-  redondearCantidad,
-  fechaHoraVenezuela,
-  mostrarFechaPedido,
-  buscarArticuloPedido,
-  validarCantidadesArticulo,
-  pendientesArticulo,
-  calcularEstadoPedido,
-  registrarHistorialPedido,
-  semaforoPedido
+  responsablePedido, validarIdPedido, cantidadPedido,
+  redondearCantidad, fechaHoraVenezuela, mostrarFechaPedido,
+  buscarArticuloPedido, validarCantidadesArticulo,
+  pendientesArticulo, calcularEstadoPedido,
+  registrarHistorialPedido, semaforoPedido,
+  validarLugarEntrega, entregaDirectaRubio,
+  mostrarSoloFechaPedido, mostrarSoloHoraPedido
 } from "../utils/controlPedidos.js";
 
 import {
@@ -41,6 +36,18 @@ import {
 
 const TIENDITA = "TIENDITA";
 const MONASTERIO = "MONASTERIO";
+
+function sedeOperacionPedido(req) {
+  const sede = req.body?.sede ?? req.query?.sede ?? TIENDITA;
+  comprobarAcceso(req, sede);
+  return sede;
+}
+
+function comprobarOrigenPedido(pedido, sede) {
+  if ((pedido.sedeOrigen || TIENDITA) !== sede) {
+    throw fallo(403, "El pedido pertenece a otra sede.");
+  }
+}
 
 const CATEGORIAS = [
   "ORNAMENTOS",
@@ -210,18 +217,17 @@ function comprobarPedidoActivo(pedido) {
 // =============================================
 
 function comprobarPedidoSinEnviar(pedido) {
-
   comprobarPedidoActivo(pedido);
-
-  if (pedido.estado !== "SIN_ENVIAR") {
-
-    throw fallo(
-      409,
-      "El pedido ya fue enviado al Monasterio."
-    );
-
+  const tieneMovimientos = pedido.articulos.some(a =>
+    a.cantidadPreparada > 0 ||
+    a.cantidadEnviada > 0 ||
+    a.cantidadRecibida > 0 ||
+    a.cantidadEntregada > 0
+  );
+  if (pedido.estado !== "SIN_ENVIAR" || tieneMovimientos ||
+      pedido.fechaInicioElaboracion || pedido.fechaEnvioMonasterio) {
+    throw fallo(409, "El pedido ya fue procesado y no puede modificarse como borrador.");
   }
-
 }
 
 // =============================================
@@ -671,7 +677,7 @@ export async function productosParaPedidos(
 
   try {
 
-    comprobarAcceso(req, TIENDITA);
+    sedeOperacionPedido(req);
 
     const filtro = {
       disponibleParaPedidos: true,
@@ -762,8 +768,10 @@ async function prepararClientePedido(datos, session) {
 
 export async function crearPedido(req, res) {
   try {
-    const responsable = responsablePedido(req, TIENDITA);
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
     const datos = req.body || {};
+    const lugarEntrega = validarLugarEntrega(datos.lugarEntrega);
     const observaciones = textoPedido(datos.observaciones, 3000);
     const fechaEntrega = fechaHoraVenezuela(datos.fechaEntrega, datos.horaEntrega);
     if (fechaEntrega.getTime() <= Date.now()) {
@@ -775,8 +783,9 @@ export async function crearPedido(req, res) {
       const numero = await siguienteNumeroPedido(session);
       const nuevoPedido = new Pedido({
         numero,
-        sedeOrigen: TIENDITA,
+        sedeOrigen: sede,
         sedePreparacion: MONASTERIO,
+        lugarEntrega,
         clienteId: datosCliente.clienteId,
         cliente: datosCliente.cliente,
         telefono: datosCliente.telefono,
@@ -788,30 +797,28 @@ export async function crearPedido(req, res) {
         observaciones,
         fotografias: [],
         revision: 1,
-        revisionConfirmadaMonasterio: 0,
+        revisionConfirmadaMonasterio: sede === MONASTERIO ? 1 : 0,
         modificacionPendiente: false,
         historial: []
       });
+      if (sede === MONASTERIO) validarArticulosParaEnvio(nuevoPedido);
       registrarHistorialPedido(nuevoPedido, {
         accion: "REGISTRO_PEDIDO",
-        sede: TIENDITA,
+        sede,
         responsable,
         estadoAnterior: "",
         estadoNuevo: "SIN_ENVIAR",
-        observaciones: "Pedido registrado en la Tiendita."
+        observaciones: `Pedido registrado en ${sede}. Entrega en ${lugarEntrega}.`
       });
       await nuevoPedido.save({ session });
       return nuevoPedido.toObject();
     });
     return res.status(201).json({
       ok: true,
-      mensaje: "Pedido registrado correctamente. Pendiente de enviar al Monasterio.",
-      pedido: {
-        ...pedido,
-        numeroFormateado: "PED-" + String(pedido.numero).padStart(6, "0"),
-        fechaEntregaTexto: mostrarFechaPedido(pedido.fechaEntrega),
-        semaforo: semaforoPedido(pedido)
-      }
+      mensaje: sede === MONASTERIO
+        ? "Pedido registrado correctamente en el Monasterio."
+        : "Pedido registrado correctamente. Pendiente de enviar al Monasterio.",
+      pedido: pedidoParaConsulta(pedido)
     });
   } catch (error) {
     return responderErrorPedido(res, error);
@@ -840,65 +847,27 @@ function fotografiasParaConsulta(fotografias) {
 // PREPARAR PEDIDO PARA MOSTRAR
 // =============================================
 
-function pedidoParaConsulta(
-  documento,
-  incluirHistorial = false
-) {
-
-  const pedido = documento.toObject
-    ? documento.toObject()
-    : documento;
-
+function pedidoParaConsulta(documento, incluirHistorial = false) {
+  const pedido = documento.toObject ? documento.toObject() : documento;
+  const lugarEntrega = pedido.lugarEntrega || "SAN CRISTÓBAL";
   const resultado = {
-
     ...pedido,
-
-    numeroFormateado:
-      "PED-" +
-      String(pedido.numero).padStart(6, "0"),
-
-    fechaPedidoTexto:
-      mostrarFechaPedido(
-        pedido.fechaPedido
-      ),
-
-    fechaEntregaTexto:
-      mostrarFechaPedido(
-        pedido.fechaEntrega
-      ),
-
-    semaforo:
-      semaforoPedido(pedido),
-
-    fotografias:
-      fotografiasParaConsulta(
-        pedido.fotografias
-      ),
-
-    articulos: pedido.articulos.map(
-      articulo => ({
-
-        ...articulo,
-
-        pendientes:
-          pendientesArticulo(articulo),
-
-        fotografias:
-          fotografiasParaConsulta(
-            articulo.fotografias
-          )
-
-      })
-    )
-
+    lugarEntrega,
+    numeroFormateado: "PED-" + String(pedido.numero).padStart(6, "0"),
+    fechaPedidoTexto: mostrarFechaPedido(pedido.fechaPedido),
+    fechaEntregaTexto: mostrarFechaPedido(pedido.fechaEntrega),
+    fechaEntregaSolo: mostrarSoloFechaPedido(pedido.fechaEntrega),
+    horaEntregaTexto: mostrarSoloHoraPedido(pedido.fechaEntrega),
+    semaforo: semaforoPedido(pedido),
+    fotografias: fotografiasParaConsulta(pedido.fotografias),
+    articulos: pedido.articulos.map(articulo => ({
+      ...articulo,
+      pendientes: pendientesArticulo(articulo, lugarEntrega),
+      fotografias: fotografiasParaConsulta(articulo.fotografias)
+    }))
   };
-
-  if (!incluirHistorial) {
-    delete resultado.historial;
-  }
-
+  if (!incluirHistorial) delete resultado.historial;
   return resultado;
-
 }
 
 // =============================================
@@ -909,25 +878,20 @@ export async function listarPedidos(
   req,
   res
 ) {
-
   try {
-
     const sede = req.query.sede;
-
     comprobarAcceso(req, sede);
-
     const filtro = {};
-
     // El Monasterio no puede consultar
     // los pedidos que todavía son borradores.
-
     if (sede === MONASTERIO) {
-
-      filtro.fechaEnvioMonasterio = {
-        $ne: null
-      };
-
-    }
+    filtro.$and = [{
+      $or: [
+        { sedeOrigen: MONASTERIO },
+        { fechaEnvioMonasterio: { $ne: null } }
+      ]
+    }];
+  }
 
     // -----------------------------------------
     // FILTRO POR CATEGORÍA
@@ -1204,29 +1168,18 @@ export async function consultarPedido(
   req,
   res
 ) {
-
   try {
-
     const sede = req.query.sede;
-
     comprobarAcceso(req, sede);
-
     const pedido =
       await obtenerPedidoInterno(
         req.params.id
       );
-
-    if (
-      sede === MONASTERIO &&
-      !pedido.fechaEnvioMonasterio
-    ) {
-
-      throw fallo(
-        404,
-        "El pedido no está disponible."
-      );
-
-    }
+    if (sede === MONASTERIO &&
+      pedido.sedeOrigen !== MONASTERIO &&
+      !pedido.fechaEnvioMonasterio) {
+    throw fallo(404, "El pedido no está disponible.");
+  }
 
     // -----------------------------------------
     // CONSULTAR HISTORIAL DE ENVÍOS
@@ -1302,16 +1255,15 @@ export async function consultarPedido(
 
 export async function modificarPedido(req, res) {
   try {
-    const responsable = responsablePedido(req, TIENDITA);
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
     const datos = req.body || {};
     const pedido = await transaccionPedido(async session => {
       const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarOrigenPedido(pedido, sede);
       comprobarPedidoSinEnviar(pedido);
       // CONTROL DE REVISIONES
-      if (
-        !Number.isSafeInteger(datos.revision) ||
-        datos.revision !== pedido.revision
-      ) {
+      if (!Number.isSafeInteger(datos.revision) || datos.revision !== pedido.revision) {
         throw fallo(409, "El pedido fue modificado. Actualice la información antes de continuar.");
       }
       const anterior = {
@@ -1319,8 +1271,9 @@ export async function modificarPedido(req, res) {
         cliente: pedido.cliente,
         telefono: pedido.telefono,
         fechaEntrega: pedido.fechaEntrega,
+        lugarEntrega: pedido.lugarEntrega || "SAN CRISTÓBAL",
         observaciones: pedido.observaciones,
-        articulos: pedido.articulos.map(articulo => articulo.toObject())
+        articulos: pedido.articulos.map(a => a.toObject())
       };
       // DATOS DEL CLIENTE
       if (datos.clienteId !== undefined) {
@@ -1348,18 +1301,16 @@ export async function modificarPedido(req, res) {
         }
       }
       // FECHA Y HORA DE ENTREGA
-      if (
-        datos.fechaEntrega !== undefined ||
-        datos.horaEntrega !== undefined
-      ) {
-        const fechaEntrega = fechaHoraVenezuela(
-          datos.fechaEntrega,
-          datos.horaEntrega
-        );
+      if (datos.fechaEntrega !== undefined || datos.horaEntrega !== undefined) {
+        const fechaEntrega = fechaHoraVenezuela(datos.fechaEntrega, datos.horaEntrega);
         if (fechaEntrega.getTime() <= Date.now()) {
           throw fallo(400, "La fecha y hora de entrega deben ser posteriores al momento actual.");
         }
         pedido.fechaEntrega = fechaEntrega;
+      }
+      // LUGAR DE ENTREGA
+      if (datos.lugarEntrega !== undefined) {
+        pedido.lugarEntrega = validarLugarEntrega(datos.lugarEntrega);
       }
       // OBSERVACIONES
       if (datos.observaciones !== undefined) {
@@ -1367,9 +1318,7 @@ export async function modificarPedido(req, res) {
       }
       // MODIFICAR ARTÍCULOS
       if (datos.articulos !== undefined) {
-        const nuevosArticulos = await prepararArticulosPedido(
-          datos.articulos, session
-        );
+        const nuevosArticulos = await prepararArticulosPedido(datos.articulos, session);
         const identificadores = new Set();
         for (let i = 0; i < nuevosArticulos.length; i++) {
           const datosArticulo = datos.articulos[i];
@@ -1385,41 +1334,37 @@ export async function modificarPedido(req, res) {
             if (String(existente.productoId) !== String(nuevo.productoId)) {
               throw fallo(400, "Para cambiar el producto, elimine la fila y agregue otra.");
             }
-            // CONSERVAR IDENTIFICADOR Y FOTOGRAFÍAS
             nuevo._id = existente._id;
-            nuevo.fotografias = existente.fotografias.map(
-              foto => foto.toObject()
-            );
+            nuevo.fotografias = existente.fotografias.map(foto => foto.toObject());
           }
         }
         // PROTEGER ARTÍCULOS CON FOTOGRAFÍAS
         for (const existente of pedido.articulos) {
-          if (
-            !identificadores.has(String(existente._id)) &&
-            existente.fotografias.length > 0
-          ) {
+          if (!identificadores.has(String(existente._id)) && existente.fotografias.length > 0) {
             throw fallo(409, `Retire primero las fotografías de ${existente.descripcion} antes de eliminar el artículo.`);
           }
         }
-        if (
-        pedido.fotografias.length > 0 &&
-        !nuevosArticulos.some(a =>
-        ["ORNAMENTOS", "MANUALIDADES"].includes(a.categoria)
-      )
-      ) {
-        throw fallo(409, "Retire primero las fotografías generales del pedido.");
-      }
+        if (pedido.fotografias.length > 0 &&
+            !nuevosArticulos.some(a => ["ORNAMENTOS", "MANUALIDADES"].includes(a.categoria))) {
+          throw fallo(409, "Retire primero las fotografías generales del pedido.");
+        }
         pedido.articulos = nuevosArticulos;
       }
       // ACTUALIZAR REVISIÓN E HISTORIAL
       pedido.revision += 1;
+      if (sede === MONASTERIO) {
+        pedido.revisionConfirmadaMonasterio = pedido.revision;
+        pedido.modificacionPendiente = false;
+      }
       registrarHistorialPedido(pedido, {
         accion: "MODIFICACION_BORRADOR",
-        sede: TIENDITA,
+        sede,
         responsable,
-        estadoAnterior: "SIN_ENVIAR",
-        estadoNuevo: "SIN_ENVIAR",
-        observaciones: "Pedido modificado antes de su envío.",
+        estadoAnterior: pedido.estado,
+        estadoNuevo: pedido.estado,
+        observaciones: sede === MONASTERIO
+          ? "Pedido modificado en el Monasterio."
+          : "Pedido modificado antes de su envío.",
         cambios: {
           anterior,
           nuevo: {
@@ -1427,10 +1372,9 @@ export async function modificarPedido(req, res) {
             cliente: pedido.cliente,
             telefono: pedido.telefono,
             fechaEntrega: pedido.fechaEntrega,
+            lugarEntrega: pedido.lugarEntrega || "SAN CRISTÓBAL",
             observaciones: pedido.observaciones,
-            articulos: pedido.articulos.map(
-              articulo => articulo.toObject()
-            )
+            articulos: pedido.articulos.map(a => a.toObject())
           }
         }
       });
@@ -1452,145 +1396,46 @@ export async function modificarPedido(req, res) {
 // ENVIAR PEDIDO AL MONASTERIO
 // =============================================
 
-export async function enviarPedidoMonasterio(
-  req,
-  res
-) {
-
+export async function enviarPedidoMonasterio(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoSinEnviar(pedido);
-
-        // Comprobar que la encargada está
-        // enviando la última revisión.
-
-        if (
-          !Number.isSafeInteger(
-            req.body?.revision
-          ) ||
-          req.body.revision !== pedido.revision
-        ) {
-
-          throw fallo(
-            409,
-            "El pedido fue modificado. " +
-            "Actualice la información antes de enviarlo."
-          );
-
-        }
-
-        // -------------------------------------
-        // VALIDAR FECHA DE ENTREGA
-        // -------------------------------------
-
-        if (
-          pedido.fechaEntrega.getTime() <=
-          Date.now()
-        ) {
-
-          throw fallo(
-            400,
-            "La fecha de entrega está vencida. " +
-            "Actualícela antes de enviar el pedido."
-          );
-
-        }
-
-        // -------------------------------------
-        // VALIDAR ARTÍCULOS
-        // -------------------------------------
-
-        validarArticulosParaEnvio(
-          pedido
-        );
-
-        // -------------------------------------
-        // REGISTRAR ENVÍO
-        // -------------------------------------
-
-        pedido.fechaEnvioMonasterio =
-          new Date();
-
-        pedido.responsableEnvioMonasterio =
-          responsable;
-
-        pedido.revisionConfirmadaMonasterio =
-          0;
-
-        pedido.modificacionPendiente =
-          false;
-
-        const estados =
-          actualizarEstadoPedido(
-            pedido
-          );
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: "ENVIO_AL_MONASTERIO",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            ...estados,
-
-            observaciones:
-              "Pedido enviado al Monasterio. " +
-              "Pendiente de confirmar recepción."
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return pedido.toObject();
-
+    const responsable = responsablePedido(req, TIENDITA);
+    const pedido = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarOrigenPedido(pedido, TIENDITA);
+      comprobarPedidoSinEnviar(pedido);
+      if (!Number.isSafeInteger(req.body?.revision) ||
+          req.body.revision !== pedido.revision) {
+        throw fallo(409, "El pedido fue modificado. Actualice la información antes de enviarlo.");
       }
-
-    );
-
+      if (pedido.fechaEntrega.getTime() <= Date.now()) {
+        throw fallo(400, "La fecha de entrega está vencida. Actualícela antes de enviar el pedido.");
+      }
+      validarArticulosParaEnvio(pedido);
+      pedido.fechaEnvioMonasterio = new Date();
+      pedido.responsableEnvioMonasterio = responsable;
+      pedido.revisionConfirmadaMonasterio = 0;
+      pedido.modificacionPendiente = false;
+      const estados = actualizarEstadoPedido(pedido);
+      registrarHistorialPedido(pedido, {
+        accion: "ENVIO_AL_MONASTERIO",
+        sede: TIENDITA,
+        responsable,
+        ...estados,
+        observaciones: "Pedido enviado al Monasterio. Pendiente de confirmar recepción."
+      });
+      await pedido.save({ session });
+      return pedido.toObject();
+    });
     return res.json({
-
       ok: true,
-
-      mensaje:
-        "Pedido enviado correctamente al Monasterio.",
-
-      pedido: pedidoParaConsulta(
-        pedido,
-        true
-      )
+      mensaje: "Pedido enviado correctamente al Monasterio.",
+      pedido: pedidoParaConsulta(pedido, true)
     });
   } catch (error) {
-    return responderErrorPedido(
-      res,
-      error
-    );
+    return responderErrorPedido(res, error);
   }
 }
+
 // =============================================
 // LOCALIZAR FOTOGRAFÍAS DEL PEDIDO
 // =============================================
@@ -1623,534 +1468,189 @@ function destinoFotografias(
 // AGREGAR FOTOGRAFÍAS DE REFERENCIA
 // =============================================
 
-export async function agregarFotografiasPedido(
-  req,
-  res
-) {
-
+export async function agregarFotografiasPedido(req, res) {
   let fotografias = [];
   let guardado = false;
   let guardadoIncierto = false;
-
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
-    const articuloId = textoPedido(
-      req.body?.articuloId,
-      24
-    );
-
-    const descripcion = textoPedido(
-      req.body?.descripcion,
-      500
-    );
-
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
+    const articuloId = textoPedido(req.body?.articuloId, 24);
+    const descripcion = textoPedido(req.body?.descripcion, 500);
     const archivos = req.files || [];
-
     if (!archivos.length) {
-
-      throw fallo(
-        400,
-        "Debe seleccionar al menos una fotografía."
-      );
-
+      throw fallo(400, "Debe seleccionar al menos una fotografía.");
     }
-
-    // -----------------------------------------
     // COMPROBAR PEDIDO ANTES DE SUBIR
-    // -----------------------------------------
-
-    const existente =
-      await obtenerPedidoInterno(
-        req.params.id
-      );
-
+    const existente = await obtenerPedidoInterno(req.params.id);
+    comprobarOrigenPedido(existente, sede);
     comprobarPedidoSinEnviar(existente);
     validarFotografiasReferencia(existente, articuloId);
-
-    const destinoInicial =
-      destinoFotografias(
-        existente,
-        articuloId
-      );
-
-    if (
-      destinoInicial.fotografias.length +
-      archivos.length > 20
-    ) {
-
-      throw fallo(
-        400,
-        "Puede conservar hasta 20 fotografías " +
-        "por pedido general o artículo."
-      );
-
+    const destinoInicial = destinoFotografias(existente, articuloId);
+    if (destinoInicial.fotografias.length + archivos.length > 20) {
+      throw fallo(400, "Puede conservar hasta 20 fotografías por pedido general o artículo.");
     }
-
-    // -----------------------------------------
     // GUARDAR EN CLOUDINARY
-    // -----------------------------------------
-
-    fotografias =
-      await guardarFotografiasPedido(
-
-        archivos,
-
-        "REFERENCIA",
-
-        responsable
-
-      );
-
+    fotografias = await guardarFotografiasPedido(archivos, "REFERENCIA", responsable);
     for (const foto of fotografias) {
-
       foto.descripcion = descripcion;
-
     }
-
-    // -----------------------------------------
     // REGISTRAR EN MONGODB
-    // -----------------------------------------
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoSinEnviar(pedido);
-        validarFotografiasReferencia(existente, articuloId);
-
-        const destino =
-          destinoFotografias(
-            pedido,
-            articuloId
-          );
-
-        if (
-          destino.fotografias.length +
-          fotografias.length > 20
-        ) {
-
-          throw fallo(
-            409,
-            "Se alcanzó el límite de fotografías."
-          );
-
-        }
-
-        destino.fotografias.push(
-          ...fotografias
-        );
-
-        pedido.revision += 1;
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: "AGREGAR_FOTOGRAFIAS",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            estadoAnterior: pedido.estado,
-
-            estadoNuevo: pedido.estado,
-
-            observaciones:
-              `Se agregaron ${fotografias.length} ` +
-              "fotografías de referencia.",
-
-            cambios: {
-
-              articuloId:
-                articuloId || null,
-
-              cantidad:
-                fotografias.length
-
-            }
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return pedido.toObject();
-
+    const pedido = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarOrigenPedido(pedido, sede);
+      comprobarPedidoSinEnviar(pedido);
+      validarFotografiasReferencia(pedido, articuloId);
+      const destino = destinoFotografias(pedido, articuloId);
+      if (destino.fotografias.length + fotografias.length > 20) {
+        throw fallo(409, "Se alcanzó el límite de fotografías.");
       }
-
-    );
-
-    guardado = true;
-
-    return res.json({
-
-      ok: true,
-
-      mensaje:
-        "Fotografías guardadas correctamente.",
-
-      pedido: pedidoParaConsulta(
-        pedido,
-        true
-      )
-
+      destino.fotografias.push(...fotografias);
+      pedido.revision += 1;
+      if (sede === MONASTERIO) {
+        pedido.revisionConfirmadaMonasterio = pedido.revision;
+        pedido.modificacionPendiente = false;
+      }
+      registrarHistorialPedido(pedido, {
+        accion: "AGREGAR_FOTOGRAFIAS",
+        sede,
+        responsable,
+        estadoAnterior: pedido.estado,
+        estadoNuevo: pedido.estado,
+        observaciones: `Se agregaron ${fotografias.length} fotografías de referencia.`,
+        cambios: {
+          articuloId: articuloId || null,
+          cantidad: fotografias.length
+        }
+      });
+      await pedido.save({ session });
+      return pedido.toObject();
     });
-
+    guardado = true;
+    return res.json({
+      ok: true,
+      mensaje: "Fotografías guardadas correctamente.",
+      pedido: pedidoParaConsulta(pedido, true)
+    });
   } catch (error) {
-
-    guardadoIncierto =
-      error.hasErrorLabel?.(
-        "UnknownTransactionCommitResult"
-      ) === true;
-
-    // No eliminar imágenes si existe
-    // incertidumbre sobre la confirmación
-    // de la transacción.
-
-    if (
-      !guardado &&
-      !guardadoIncierto &&
-      fotografias.length
-    ) {
-
-      await eliminarFotografiasPedido(
-        fotografias
-      );
-
+    guardadoIncierto = error.hasErrorLabel?.("UnknownTransactionCommitResult") === true;
+    // PROTEGER FOTOGRAFÍAS ANTE CONFIRMACIÓN INCIERTA
+    if (!guardado && !guardadoIncierto && fotografias.length) {
+      await eliminarFotografiasPedido(fotografias);
     }
-
     if (guardadoIncierto) {
-
-      console.error(
-        "Confirmación incierta de fotografías:",
-        req.params.id
-      );
-
+      console.error("Confirmación incierta de fotografías:", req.params.id);
     }
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
 
 // =============================================
 // RETIRAR FOTOGRAFÍA DE REFERENCIA
 // =============================================
 
-export async function retirarFotografiaPedido(
-  req,
-  res
-) {
-
+export async function retirarFotografiaPedido(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
-    const articuloId = textoPedido(
-      req.body?.articuloId,
-      24
-    );
-
-    const fotografiaId = validarIdPedido(
-      req.params.fotografiaId
-    );
-
-    // -----------------------------------------
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
+    const articuloId = textoPedido(req.body?.articuloId, 24);
+    const fotografiaId = validarIdPedido(req.params.fotografiaId);
     // RETIRAR REFERENCIA DE MONGODB
-    // -----------------------------------------
-
-    const resultado = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoSinEnviar(pedido);
-
-        const destino =
-          destinoFotografias(
-            pedido,
-            articuloId
-          );
-
-        const fotografia =
-          destino.fotografias.id(
-            fotografiaId
-          );
-
-        if (!fotografia) {
-
-          throw fallo(
-            404,
-            "No se encontró la fotografía."
-          );
-
-        }
-
-        const retirada =
-          fotografia.toObject();
-
-        destino.fotografias.pull(
-          fotografiaId
-        );
-
-        pedido.revision += 1;
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: "RETIRAR_FOTOGRAFIA",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            estadoAnterior: pedido.estado,
-
-            estadoNuevo: pedido.estado,
-
-            observaciones:
-              "Se retiró una fotografía de referencia.",
-
-            cambios: {
-
-              articuloId:
-                articuloId || null,
-
-              fotografiaId,
-
-              nombreOriginal:
-                retirada.nombreOriginal
-
-            }
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return {
-
-          pedido: pedido.toObject(),
-
-          fotografia: retirada
-
-        };
-
+    const resultado = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarOrigenPedido(pedido, sede);
+      comprobarPedidoSinEnviar(pedido);
+      const destino = destinoFotografias(pedido, articuloId);
+      const fotografia = destino.fotografias.id(fotografiaId);
+      if (!fotografia) {
+        throw fallo(404, "No se encontró la fotografía.");
       }
-
-    );
-
-    // -----------------------------------------
-    // ELIMINAR ARCHIVO DE CLOUDINARY
-    // -----------------------------------------
-
-    const errores =
-      await eliminarFotografiasPedido([
-        resultado.fotografia
-      ]);
-
-    return res.json({
-
-      ok: true,
-
-      mensaje:
-        "Fotografía retirada del pedido.",
-
-      advertencia: errores.length
-        ? "La eliminación del archivo en la nube " +
-          "requiere revisión."
-        : "",
-
-      pedido: pedidoParaConsulta(
-        resultado.pedido,
-        true
-      )
-
+      const retirada = fotografia.toObject();
+      destino.fotografias.pull(fotografiaId);
+      pedido.revision += 1;
+      if (sede === MONASTERIO) {
+        pedido.revisionConfirmadaMonasterio = pedido.revision;
+        pedido.modificacionPendiente = false;
+      }
+      registrarHistorialPedido(pedido, {
+        accion: "RETIRAR_FOTOGRAFIA",
+        sede,
+        responsable,
+        estadoAnterior: pedido.estado,
+        estadoNuevo: pedido.estado,
+        observaciones: "Se retiró una fotografía de referencia.",
+        cambios: {
+          articuloId: articuloId || null,
+          fotografiaId,
+          nombreOriginal: retirada.nombreOriginal
+        }
+      });
+      await pedido.save({ session });
+      return {
+        pedido: pedido.toObject(),
+        fotografia: retirada
+      };
     });
-
+    // ELIMINAR ARCHIVO DE CLOUDINARY
+    const errores = await eliminarFotografiasPedido([resultado.fotografia]);
+    return res.json({
+      ok: true,
+      mensaje: "Fotografía retirada del pedido.",
+      advertencia: errores.length
+        ? "La eliminación del archivo en la nube requiere revisión."
+        : "",
+      pedido: pedidoParaConsulta(resultado.pedido, true)
+    });
   } catch (error) {
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
+
 // =============================================
 // CONFIRMAR RECEPCIÓN EN EL MONASTERIO
 // =============================================
 
-export async function recibirPedidoMonasterio(
-  req,
-  res
-) {
-
+export async function recibirPedidoMonasterio(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      MONASTERIO
-    );
-
-    const observaciones = textoPedido(
-      req.body?.observaciones,
-      2000
-    );
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoActivo(pedido);
-
-        if (
-          pedido.estado !== "ENVIADO_MONASTERIO" ||
-          !pedido.fechaEnvioMonasterio ||
-          pedido.fechaRecepcionMonasterio
-        ) {
-
-          throw fallo(
-            409,
-            "El pedido no está pendiente de recepción."
-          );
-
-        }
-
-        // Confirmar la revisión consultada.
-
-        if (
-          !Number.isSafeInteger(
-            req.body?.revision
-          ) ||
-          req.body.revision !== pedido.revision
-        ) {
-
-          throw fallo(
-            409,
-            "El pedido fue actualizado. " +
-            "Consulte nuevamente su contenido."
-          );
-
-        }
-
-        // -------------------------------------
-        // REGISTRAR RECEPCIÓN
-        // -------------------------------------
-
-        pedido.fechaRecepcionMonasterio =
-          new Date();
-
-        pedido.responsableRecepcionMonasterio =
-          responsable;
-
-        pedido.revisionConfirmadaMonasterio =
-          pedido.revision;
-
-        pedido.modificacionPendiente =
-          false;
-
-        const estados =
-          actualizarEstadoPedido(pedido);
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: "RECEPCION_MONASTERIO",
-
-            sede: MONASTERIO,
-
-            responsable,
-
-            ...estados,
-
-            observaciones:
-              observaciones ||
-              "Pedido recibido y confirmado " +
-              "por el Monasterio."
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return pedido.toObject();
-
+    const responsable = responsablePedido(req, MONASTERIO);
+    const observaciones = textoPedido(req.body?.observaciones, 2000);
+    const pedido = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarPedidoActivo(pedido);
+      if (pedido.sedeOrigen === MONASTERIO) {
+        throw fallo(409, "Los pedidos propios del Monasterio no requieren recepción.");
       }
-
-    );
-
-    return res.json({
-
-      ok: true,
-
-      mensaje:
-        "Recepción del pedido confirmada correctamente.",
-
-      pedido: pedidoParaConsulta(
-        pedido,
-        true
-      )
-
+      if (pedido.estado !== "ENVIADO_MONASTERIO" ||
+          !pedido.fechaEnvioMonasterio || pedido.fechaRecepcionMonasterio) {
+        throw fallo(409, "El pedido no está pendiente de recepción.");
+      }
+      if (!Number.isSafeInteger(req.body?.revision) ||
+          req.body.revision !== pedido.revision) {
+        throw fallo(409, "El pedido fue actualizado. Consulte nuevamente su contenido.");
+      }
+      pedido.fechaRecepcionMonasterio = new Date();
+      pedido.responsableRecepcionMonasterio = responsable;
+      pedido.revisionConfirmadaMonasterio = pedido.revision;
+      pedido.modificacionPendiente = false;
+      const estados = actualizarEstadoPedido(pedido);
+      registrarHistorialPedido(pedido, {
+        accion: "RECEPCION_MONASTERIO",
+        sede: MONASTERIO,
+        responsable,
+        ...estados,
+        observaciones: observaciones || "Pedido recibido y confirmado por el Monasterio."
+      });
+      await pedido.save({ session });
+      return pedido.toObject();
     });
-
+    return res.json({
+      ok: true,
+      mensaje: "Recepción del pedido confirmada correctamente.",
+      pedido: pedidoParaConsulta(pedido, true)
+    });
   } catch (error) {
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
 
 // =============================================
@@ -2610,106 +2110,49 @@ export async function registrarPreparacionPedido(
 // VALIDAR CONDICIONES PARA DESPACHAR
 // =============================================
 
-function comprobarDespachoPedido(
-  pedido,
-  version
-  ) {
+function comprobarDespachoPedido(pedido, version) {
   comprobarPedidoActivo(pedido);
-if (!pedido.fechaRecepcionMonasterio) {
-  throw fallo(
-    409,
-    "Debe confirmar la recepción del pedido."
-  );
-
+  if (pedido.sedeOrigen !== MONASTERIO && !pedido.fechaRecepcionMonasterio) {
+    throw fallo(409, "Debe confirmar la recepción del pedido.");
   }
-  if (
-    pedido.modificacionPendiente ||
-    pedido.revisionConfirmadaMonasterio !==
-      pedido.revision
-  ) {
-
-    throw fallo(
-      409,
-      "Existen modificaciones pendientes " +
-      "de confirmar."
-    );
-
+  if (pedido.modificacionPendiente ||
+      pedido.revisionConfirmadaMonasterio !== pedido.revision) {
+    throw fallo(409, "Existen modificaciones pendientes de confirmar.");
   }
-
-  if (
-    !Number.isSafeInteger(version) ||
-    version !== pedido.__v
-  ) {
-
-    throw fallo(
-      409,
-      "El pedido fue actualizado. " +
-      "Consulte nuevamente las cantidades."
-    );
-
+  if (!Number.isSafeInteger(version) || version !== pedido.__v) {
+    throw fallo(409, "El pedido fue actualizado. Consulte nuevamente las cantidades.");
   }
-
 }
 
 // =============================================
 // PREPARAR ARTÍCULOS DEL DESPACHO
 // =============================================
 
-function prepararArticulosDespacho(
-  pedido,
-  datos
-) {
-  if (
-    !Array.isArray(datos) ||
-    !datos.length ||
-    datos.length > 100
-  ) {
-    throw fallo(
-      400,
-      "Debe seleccionar los artículos a despachar."
-    );
+function prepararArticulosDespacho(pedido, datos) {
+  if (entregaDirectaRubio(pedido)) {
+    throw fallo(409, "Este pedido se entrega directamente al cliente en Rubio.");
+  }
+  if (!Array.isArray(datos) || !datos.length || datos.length > 100) {
+    throw fallo(400, "Debe seleccionar los artículos a despachar.");
   }
   const identificadores = new Set();
   const articulos = [];
   for (const dato of datos) {
-    if (
-      !dato ||
-      typeof dato !== "object" ||
-      Array.isArray(dato)
-    ) {
-      throw fallo(
-        400,
-        "Artículo de despacho inválido."
-      );
+    if (!dato || typeof dato !== "object" || Array.isArray(dato)) {
+      throw fallo(400, "Artículo de despacho inválido.");
     }
-    const articuloId = validarIdPedido(
-      dato.articuloId
-    );
+    const articuloId = validarIdPedido(dato.articuloId);
     const clave = String(articuloId);
     if (identificadores.has(clave)) {
-      throw fallo(
-        400,
-        "No puede repetir un artículo en el envío."
-      );
+      throw fallo(400, "No puede repetir un artículo en el envío.");
     }
     identificadores.add(clave);
-    const articulo =
-      buscarArticuloPedido(
-        pedido,
-        articuloId
-      );
-    const cantidad = cantidadPedido(
-      dato.cantidad
-    );
-const pendienteDespacho = redondearCantidad(
-  articulo.cantidad - articulo.cantidadEnviada
-);
-if (cantidad > pendienteDespacho) {
-  throw fallo(
-    409,
-    `Solo puede despachar ${pendienteDespacho} de ${articulo.descripcion}.`
-  );
-}
+    const articulo = buscarArticuloPedido(pedido, articuloId);
+    const cantidad = cantidadPedido(dato.cantidad);
+    const pendienteDespacho = redondearCantidad(articulo.cantidad - articulo.cantidadEnviada);
+    if (cantidad > pendienteDespacho) {
+      throw fallo(409, `Solo puede despachar ${pendienteDespacho} de ${articulo.descripcion}.`);
+    }
     articulos.push({
       articuloPedidoId: articulo._id,
       productoId: articulo.productoId,
@@ -2718,10 +2161,7 @@ if (cantidad > pendienteDespacho) {
       medida: articulo.medida,
       cantidadEnviada: cantidad,
       cantidadRecibida: 0,
-      observacionesEnvio: textoPedido(
-        dato.observaciones,
-        1000
-      ),
+      observacionesEnvio: textoPedido(dato.observaciones, 1000),
       observacionesRecepcion: ""
     });
   }
@@ -3688,332 +3128,126 @@ export async function recibirDespachoTiendita(
 // REGISTRAR ENTREGA AL CLIENTE
 // =============================================
 
-export async function entregarPedidoCliente(
-  req,
-  res
-) {
-
+export async function entregarPedidoCliente(req, res) {
   try {
-
-    const responsable = responsablePedido(
-      req,
-      TIENDITA
-    );
-
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
     const datos = req.body || {};
-
-    const observaciones = textoPedido(
-      datos.observaciones,
-      2000
-    );
-
-    const recibidoPor = textoPedido(
-      datos.recibidoPor,
-      200,
-      true
-    );
-
-    if (
-      !Array.isArray(datos.articulos) ||
-      !datos.articulos.length ||
-      datos.articulos.length > 100
-    ) {
-
-      throw fallo(
-        400,
-        "Debe seleccionar los artículos a entregar."
-      );
-
+    const observaciones = textoPedido(datos.observaciones, 2000);
+    const recibidoPor = textoPedido(datos.recibidoPor, 200, true);
+    if (!Array.isArray(datos.articulos) || !datos.articulos.length || datos.articulos.length > 100) {
+      throw fallo(400, "Debe seleccionar los artículos a entregar.");
     }
-
-    const pedido = await transaccionPedido(
-
-      async session => {
-
-        const pedido =
-          await obtenerPedidoInterno(
-            req.params.id,
-            session
-          );
-
-        comprobarPedidoActivo(pedido);
-
-        // -------------------------------------
-        // COMPROBAR RECEPCIÓN EN TIENDITA
-        // -------------------------------------
-
-        if (
-          !pedido.fechaUltimaRecepcionTiendita
-        ) {
-
-          throw fallo(
-            409,
-            "Todavía no se han recibido productos " +
-            "de este pedido en la Tiendita."
-          );
-
-        }
-
-        // -------------------------------------
-        // COMPROBAR VERSIÓN DEL PEDIDO
-        // -------------------------------------
-
-        if (
-          !Number.isSafeInteger(datos.version) ||
-          datos.version !== pedido.__v
-        ) {
-
-          throw fallo(
-            409,
-            "El pedido fue actualizado. " +
-            "Consulte nuevamente las cantidades."
-          );
-
-        }
-
-        const identificadores = new Set();
-
-        const cambios = [];
-
-        const fechaEntregaReal = new Date();
-
-        // -------------------------------------
-        // REGISTRAR ARTÍCULOS ENTREGADOS
-        // -------------------------------------
-
-        for (const dato of datos.articulos) {
-
-          if (
-            !dato ||
-            typeof dato !== "object" ||
-            Array.isArray(dato)
-          ) {
-
-            throw fallo(
-              400,
-              "Artículo de entrega inválido."
-            );
-
-          }
-
-          validarIdPedido(dato.articuloId);
-
-          const articuloId = dato.articuloId;
-
-          const clave = String(articuloId);
-
-          if (identificadores.has(clave)) {
-
-            throw fallo(
-              400,
-              "No puede repetir un artículo " +
-              "en la entrega."
-            );
-
-          }
-
-          identificadores.add(clave);
-
-          const articulo =
-            buscarArticuloPedido(
-              pedido,
-              articuloId
-            );
-
-          const cantidad = cantidadPedido(
-            dato.cantidad
-          );
-
-          const disponible =
-            redondearCantidad(
-
-              articulo.cantidadRecibida -
-              articulo.cantidadEntregada
-
-            );
-
-          // No entregar productos que todavía
-          // no se encuentran en la Tiendita.
-
-          if (cantidad > disponible) {
-
-            throw fallo(
-
-              409,
-
-              `Solo puede entregar ${disponible} ` +
-              `de ${articulo.descripcion}.`
-
-            );
-
-          }
-
-          const cantidadAnterior =
-            articulo.cantidadEntregada;
-
-          articulo.cantidadEntregada =
-            redondearCantidad(
-
-              cantidadAnterior + cantidad
-
-            );
-
-          validarCantidadesArticulo(
-            articulo
-          );
-
-          cambios.push({
-
-            articuloId: articulo._id,
-
-            productoId: articulo.productoId,
-
-            codigo: articulo.codigo,
-
-            descripcion: articulo.descripcion,
-
-            cantidadAnterior,
-
-            cantidadEntregada: cantidad,
-
-            cantidadEntregadaAcumulada:
-              articulo.cantidadEntregada,
-
-            cantidadSolicitada:
-              articulo.cantidad,
-
-            pendienteCliente:
-              redondearCantidad(
-
-                articulo.cantidad -
-                articulo.cantidadEntregada
-
-              )
-
-          });
-
-        }
-
-        // -------------------------------------
-        // COMPROBAR ENTREGA COMPLETA
-        // -------------------------------------
-
-        const entregaCompleta =
-          pedido.articulos.every(
-
-            articulo =>
-              articulo.cantidadEntregada ===
-              articulo.cantidad
-
-          );
-
-        if (entregaCompleta) {
-
-          pedido.fechaEntregaCompleta =
-            fechaEntregaReal;
-
-        }
-
-        // -------------------------------------
-        // ACTUALIZAR ESTADO DEL PEDIDO
-        // -------------------------------------
-
-        const estados =
-          actualizarEstadoPedido(pedido);
-
-        // -------------------------------------
-        // REGISTRAR HISTORIAL DE ENTREGA
-        // -------------------------------------
-
-        registrarHistorialPedido(
-
-          pedido,
-
-          {
-
-            accion: entregaCompleta
-
-              ? "ENTREGA_COMPLETA_CLIENTE"
-
-              : "ENTREGA_PARCIAL_CLIENTE",
-
-            sede: TIENDITA,
-
-            responsable,
-
-            ...estados,
-
-            observaciones:
-
-              observaciones ||
-
-              (
-                entregaCompleta
-
-                  ? "Pedido entregado completamente."
-
-                  : "Entrega parcial al cliente."
-              ),
-
-            cambios: {
-
-              recibidoPor,
-
-              fechaEntregaReal,
-
-              entregaCompleta,
-
-              articulos: cambios
-
-            }
-
-          }
-
-        );
-
-        await pedido.save({
-          session
-        });
-
-        return pedido.toObject();
-
+    const pedido = await transaccionPedido(async session => {
+      const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarPedidoActivo(pedido);
+      const directa = entregaDirectaRubio(pedido);
+      const sedeEntrega = directa ? MONASTERIO : TIENDITA;
+      if (sede !== sedeEntrega) {
+        throw fallo(403, "El pedido debe entregarse en la sede correspondiente al lugar de entrega.");
       }
-
-    );
-
-    const entregaCompleta =
-      pedido.estado === "ENTREGADO";
-
-    return res.json({
-
-      ok: true,
-
-      mensaje: entregaCompleta
-
-        ? "Pedido entregado completamente. " +
-          "El pedido ha sido finalizado."
-
-        : "Entrega parcial registrada correctamente.",
-
-      entregaCompleta,
-
-      pedido: pedidoParaConsulta(
-        pedido,
-        true
-      )
-
+      // COMPROBAR CONDICIONES DE ENTREGA
+      if (directa) {
+        if (pedido.sedeOrigen !== MONASTERIO && !pedido.fechaRecepcionMonasterio) {
+          throw fallo(409, "Debe confirmar la recepción del pedido en el Monasterio.");
+        }
+        if (pedido.modificacionPendiente || pedido.revisionConfirmadaMonasterio !== pedido.revision) {
+          throw fallo(409, "Existen modificaciones pendientes de confirmar.");
+        }
+      } else if (!pedido.fechaUltimaRecepcionTiendita) {
+        throw fallo(409, "Todavía no se han recibido productos de este pedido en la Tiendita.");
+      }
+      // COMPROBAR VERSIÓN
+      if (!Number.isSafeInteger(datos.version) || datos.version !== pedido.__v) {
+        throw fallo(409, "El pedido fue actualizado. Consulte nuevamente las cantidades.");
+      }
+      const identificadores = new Set();
+      const cambios = [];
+      const fechaEntregaReal = new Date();
+      // REGISTRAR ARTÍCULOS ENTREGADOS
+      for (const dato of datos.articulos) {
+        if (!dato || typeof dato !== "object" || Array.isArray(dato)) {
+          throw fallo(400, "Artículo de entrega inválido.");
+        }
+        const articuloId = validarIdPedido(dato.articuloId);
+        const clave = String(articuloId);
+        if (identificadores.has(clave)) {
+          throw fallo(400, "No puede repetir un artículo en la entrega.");
+        }
+        identificadores.add(clave);
+        const articulo = buscarArticuloPedido(pedido, articuloId);
+        const cantidad = cantidadPedido(dato.cantidad);
+        const disponible = redondearCantidad(
+          (directa ? articulo.cantidad : articulo.cantidadRecibida) -
+          articulo.cantidadEntregada
+        );
+        if (cantidad > disponible) {
+          throw fallo(409, `Solo puede entregar ${disponible} de ${articulo.descripcion}.`);
+        }
+        const cantidadAnterior = articulo.cantidadEntregada;
+        articulo.cantidadEntregada = redondearCantidad(cantidadAnterior + cantidad);
+        if (directa) {
+          articulo.cantidadPreparada = Math.max(
+            articulo.cantidadPreparada,
+            articulo.cantidadEntregada
+          );
+        }
+        validarCantidadesArticulo(articulo, pedido.lugarEntrega);
+        cambios.push({
+          articuloId: articulo._id,
+          productoId: articulo.productoId,
+          codigo: articulo.codigo,
+          descripcion: articulo.descripcion,
+          cantidadAnterior,
+          cantidadEntregada: cantidad,
+          cantidadEntregadaAcumulada: articulo.cantidadEntregada,
+          cantidadSolicitada: articulo.cantidad,
+          pendienteCliente: redondearCantidad(articulo.cantidad - articulo.cantidadEntregada)
+        });
+      }
+      // COMPROBAR ENTREGA COMPLETA
+      const entregaCompleta = pedido.articulos.every(a => a.cantidadEntregada === a.cantidad);
+      if (entregaCompleta) {
+        pedido.fechaEntregaCompleta = fechaEntregaReal;
+        if (directa && !pedido.fechaPreparacionCompleta) {
+          pedido.fechaPreparacionCompleta = fechaEntregaReal;
+        }
+      }
+      const estados = actualizarEstadoPedido(pedido);
+      // REGISTRAR HISTORIAL
+      registrarHistorialPedido(pedido, {
+        accion: entregaCompleta ? "ENTREGA_COMPLETA_CLIENTE" : "ENTREGA_PARCIAL_CLIENTE",
+        sede,
+        responsable,
+        ...estados,
+        observaciones: observaciones || (
+          entregaCompleta ? "Pedido entregado completamente." : "Entrega parcial al cliente."
+        ),
+        cambios: {
+          recibidoPor,
+          fechaEntregaReal,
+          lugarEntrega: pedido.lugarEntrega || "SAN CRISTÓBAL",
+          entregaCompleta,
+          articulos: cambios
+        }
+      });
+      await pedido.save({ session });
+      return pedido.toObject();
     });
-
+    const entregaCompleta = pedido.estado === "ENTREGADO";
+    return res.json({
+      ok: true,
+      mensaje: entregaCompleta
+        ? "Pedido entregado completamente. El pedido ha sido finalizado."
+        : "Entrega parcial registrada correctamente.",
+      entregaCompleta,
+      pedido: pedidoParaConsulta(pedido, true)
+    });
   } catch (error) {
-
-    return responderErrorPedido(
-      res,
-      error
-    );
-
+    return responderErrorPedido(res, error);
   }
-
 }
+
 // =============================================
 // ALERTAS Y CONTADORES DE PEDIDOS
 // =============================================
@@ -4021,21 +3255,20 @@ export async function alertasPedidos(req, res) {
   try {
     const sede = req.query.sede;
     comprobarAcceso(req, sede);
-
     const ahora = new Date();
     const filtro = {
       estado: { $nin: ESTADOS_FINALIZADOS }
     };
-
     if (sede === MONASTERIO) {
-      filtro.fechaEnvioMonasterio = { $ne: null };
+      filtro.$or = [
+        { sedeOrigen: MONASTERIO },
+        { fechaEnvioMonasterio: { $ne: null } }
+      ];
     }
-
     const pedidos = await Pedido.find(filtro)
       .select("-historial -fotografias -articulos.fotografias")
       .sort({ fechaEntrega: 1, numero: 1 })
       .lean();
-
     // Fecha comercial de Venezuela.
     const formatoDia = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Caracas",
@@ -4043,12 +3276,10 @@ export async function alertasPedidos(req, res) {
       month: "2-digit",
       day: "2-digit"
     });
-
     const hoy = formatoDia.format(ahora);
     const manana = formatoDia.format(
       new Date(ahora.getTime() + 86400000)
     );
-
     const contadores = {
       activos: 0,
       sinEnviar: 0,
@@ -4067,31 +3298,25 @@ export async function alertasPedidos(req, res) {
       enviosPendientes: 0,
       enviosConNovedades: 0
     };
-
     const alertas = [];
-
     for (const pedido of pedidos) {
       const articulos = pedido.articulos;
-      const sinEnviar = !pedido.fechaEnvioMonasterio;
-      const recibidoMonasterio = !!pedido.fechaRecepcionMonasterio;
+      const origenMonasterio = pedido.sedeOrigen === MONASTERIO;
+      const directa = entregaDirectaRubio(pedido);
+      const sinEnviar = !origenMonasterio && !pedido.fechaEnvioMonasterio;
+      const recibidoMonasterio = origenMonasterio || !!pedido.fechaRecepcionMonasterio;
       const elaboracionIniciada = !!pedido.fechaInicioElaboracion;
-
-      const porPreparar = articulos.some(
-        a => a.cantidadPreparada < a.cantidad
-      );
-      const porDespachar = articulos.some(
-        a => a.cantidadPreparada > a.cantidadEnviada
-      );
-      const porRecibir = articulos.some(
-        a => a.cantidadEnviada > a.cantidadRecibida
-      );
-      const porEntregar = articulos.some(
-        a => a.cantidadRecibida > a.cantidadEntregada
-      );
-      const despachoIncompleto = articulos.some(
-        a => a.cantidadEnviada < a.cantidad
-      );
-
+      const porPreparar = articulos.some(a => a.cantidadPreparada < a.cantidad);
+      const porDespachar = !directa && recibidoMonasterio &&
+        articulos.some(a => a.cantidadEnviada < a.cantidad);
+      const porRecibir = !directa &&
+        articulos.some(a => a.cantidadEnviada > a.cantidadRecibida);
+      const porEntregar = directa
+        ? recibidoMonasterio && articulos.some(a => a.cantidadEntregada < a.cantidad)
+        : articulos.some(a => a.cantidadRecibida > a.cantidadEntregada);
+      const despachoIncompleto = !directa &&
+        articulos.some(a => a.cantidadEnviada < a.cantidad);
+      
       contadores.activos++;
 
       if (sinEnviar) contadores.sinEnviar++;
@@ -4117,9 +3342,9 @@ export async function alertasPedidos(req, res) {
       }
 
       // Alertas según las responsabilidades de cada sede.
-      const relevante = sede === TIENDITA ||
-        despachoIncompleto ||
-        pedido.modificacionPendiente;
+      const relevante = sede === TIENDITA
+        ? (!directa || pedido.sedeOrigen === TIENDITA)
+        : (directa || despachoIncompleto || pedido.modificacionPendiente);
 
       if (!relevante) continue;
 
@@ -4156,6 +3381,10 @@ export async function alertasPedidos(req, res) {
           estado: pedido.estado,
           fechaEntrega: pedido.fechaEntrega,
           fechaEntregaTexto: mostrarFechaPedido(pedido.fechaEntrega),
+          fechaEntregaSolo: mostrarSoloFechaPedido(pedido.fechaEntrega),
+          horaEntregaTexto: mostrarSoloHoraPedido(pedido.fechaEntrega),
+          sedeOrigen: pedido.sedeOrigen || TIENDITA,
+          lugarEntrega: pedido.lugarEntrega || "SAN CRISTÓBAL",
           categorias: [...new Set(articulos.map(a => a.categoria))],
           semaforo: semaforoPedido(pedido, ahora),
           minutosRestantes: Math.floor(minutos),
@@ -4207,64 +3436,49 @@ export async function alertasPedidos(req, res) {
 // =============================================
 export async function cancelarPedido(req, res) {
   try {
-    const responsable = responsablePedido(req, TIENDITA);
+    const sede = sedeOperacionPedido(req);
+    const responsable = responsablePedido(req, sede);
     const datos = req.body || {};
     const motivo = textoPedido(datos.motivo, 2000, true);
-
     const pedido = await transaccionPedido(async session => {
       const pedido = await obtenerPedidoInterno(req.params.id, session);
+      comprobarOrigenPedido(pedido, sede);
       comprobarPedidoActivo(pedido);
-
-      if (
-        !Number.isSafeInteger(datos.version) ||
-        datos.version !== pedido.__v
-      ) {
+      if (!Number.isSafeInteger(datos.version) || datos.version !== pedido.__v) {
         throw fallo(409, "El pedido fue actualizado. Consulte nuevamente.");
       }
-
       const tieneMovimientos = pedido.articulos.some(a =>
         a.cantidadPreparada > 0 ||
         a.cantidadEnviada > 0 ||
         a.cantidadRecibida > 0 ||
         a.cantidadEntregada > 0
       );
-
       if (tieneMovimientos || pedido.fechaInicioElaboracion) {
-        throw fallo(
-          409,
-          "El pedido ya inició su elaboración o tiene movimientos. " +
-          "Requiere una cancelación especial."
-        );
+        throw fallo(409, "El pedido ya inició su elaboración o tiene movimientos. Requiere una cancelación especial.");
       }
-
       const tieneEnvios = await EnvioPedido.exists({
         pedidoId: pedido._id,
         estado: { $ne: "CANCELADO" }
       }).session(session);
-
       if (tieneEnvios) {
         throw fallo(409, "El pedido tiene despachos registrados.");
       }
-
       const estadoAnterior = pedido.estado;
       pedido.estado = "CANCELADO";
       pedido.fechaCancelacion = new Date();
       pedido.motivoCancelacion = motivo;
       pedido.modificacionPendiente = false;
-
       registrarHistorialPedido(pedido, {
         accion: "CANCELACION_PEDIDO",
-        sede: TIENDITA,
+        sede,
         responsable,
         estadoAnterior,
         estadoNuevo: "CANCELADO",
         observaciones: motivo
       });
-
       await pedido.save({ session });
       return pedido.toObject();
     });
-
     return res.json({
       ok: true,
       mensaje: "Pedido cancelado correctamente.",
@@ -4283,61 +3497,40 @@ export async function corregirPreparacionPedido(req, res) {
     const responsable = responsablePedido(req, MONASTERIO);
     const datos = req.body || {};
     const motivo = textoPedido(datos.motivo, 2000, true);
-
-    if (
-      !Array.isArray(datos.articulos) ||
-      !datos.articulos.length ||
-      datos.articulos.length > 100
-    ) {
+    if (!Array.isArray(datos.articulos) || !datos.articulos.length || datos.articulos.length > 100) {
       throw fallo(400, "Seleccione los artículos que desea corregir.");
     }
-
     const pedido = await transaccionPedido(async session => {
       const pedido = await obtenerPedidoInterno(req.params.id, session);
       comprobarDespachoPedido(pedido, datos.version);
-
+      const directa = entregaDirectaRubio(pedido);
       const identificadores = new Set();
       const cambios = [];
-
       for (const dato of datos.articulos) {
         if (!dato || typeof dato !== "object" || Array.isArray(dato)) {
           throw fallo(400, "Artículo inválido.");
         }
-
         validarIdPedido(dato.articuloId);
         const clave = String(dato.articuloId);
-
         if (identificadores.has(clave)) {
           throw fallo(400, "No puede repetir artículos.");
         }
-
         identificadores.add(clave);
-
         const articulo = buscarArticuloPedido(pedido, dato.articuloId);
         const cantidad = cantidadPedido(dato.cantidadPreparada, true);
         const anterior = articulo.cantidadPreparada;
-
         if (cantidad > articulo.cantidad) {
-          throw fallo(
-            400,
-            `La cantidad preparada de ${articulo.descripcion} ` +
-            "no puede superar la solicitada."
-          );
+          throw fallo(400, `La cantidad preparada de ${articulo.descripcion} no puede superar la solicitada.`);
         }
-
-        if (cantidad < articulo.cantidadEnviada) {
-          throw fallo(
-            409,
-            `No puede reducir la preparación de ${articulo.descripcion} ` +
-            "por debajo de la cantidad ya despachada."
-          );
+        const cantidadMinima = directa
+          ? articulo.cantidadEntregada
+          : articulo.cantidadEnviada;
+        if (cantidad < cantidadMinima) {
+          throw fallo(409, `No puede reducir la preparación de ${articulo.descripcion} por debajo de la cantidad ya ${directa ? "entregada" : "despachada"}.`);
         }
-
         if (cantidad === anterior) continue;
-
         articulo.cantidadPreparada = cantidad;
-        validarCantidadesArticulo(articulo);
-
+        validarCantidadesArticulo(articulo, pedido.lugarEntrega);
         cambios.push({
           articuloId: articulo._id,
           descripcion: articulo.descripcion,
@@ -4346,24 +3539,14 @@ export async function corregirPreparacionPedido(req, res) {
           diferencia: redondearCantidad(cantidad - anterior)
         });
       }
-
       if (!cambios.length) {
         throw fallo(400, "No se encontraron cantidades para corregir.");
       }
-
-      const completo = pedido.articulos.every(
-        a => a.cantidadPreparada === a.cantidad
-      );
-
-      if (completo) {
-        pedido.fechaPreparacionCompleta =
-          pedido.fechaPreparacionCompleta || new Date();
-      } else {
-        pedido.fechaPreparacionCompleta = null;
-      }
-
+      const completo = pedido.articulos.every(a => a.cantidadPreparada === a.cantidad);
+      pedido.fechaPreparacionCompleta = completo
+        ? pedido.fechaPreparacionCompleta || new Date()
+        : null;
       const estados = actualizarEstadoPedido(pedido);
-
       registrarHistorialPedido(pedido, {
         accion: "CORRECCION_PREPARACION",
         sede: MONASTERIO,
@@ -4372,11 +3555,9 @@ export async function corregirPreparacionPedido(req, res) {
         observaciones: motivo,
         cambios
       });
-
       await pedido.save({ session });
       return pedido.toObject();
     });
-
     return res.json({
       ok: true,
       mensaje: "Cantidades preparadas corregidas correctamente.",
@@ -4386,6 +3567,7 @@ export async function corregirPreparacionPedido(req, res) {
     return responderErrorPedido(res, error);
   }
 }
+
 // =============================================
 // CONCILIAR FALTANTES Y AUTORIZAR REPOSICIÓN
 // =============================================

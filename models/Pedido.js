@@ -101,13 +101,21 @@ const PedidoSchema = new Schema({
   numero: { type: Number, required: true, unique: true },
   sedeOrigen: {
     type: String,
-    enum: ["TIENDITA"],
+    enum: ["TIENDITA", "MONASTERIO"],
     default: "TIENDITA"
   },
   sedePreparacion: {
     type: String,
     enum: ["MONASTERIO"],
     default: "MONASTERIO"
+  },
+
+  // LUGAR DE ENTREGA
+  lugarEntrega: {
+    type: String,
+    enum: ["RUBIO", "SAN CRISTÓBAL"],
+    required: true,
+    default: "SAN CRISTÓBAL"
   },
 
   // DATOS DEL CLIENTE
@@ -188,7 +196,6 @@ const PedidoSchema = new Schema({
 
   // HISTORIAL
   historial: { type: [HistorialPedidoSchema], default: [] }
-
 }, {
   timestamps: true,
   optimisticConcurrency: true
