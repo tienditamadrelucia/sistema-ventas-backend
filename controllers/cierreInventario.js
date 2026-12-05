@@ -343,7 +343,7 @@ export async function leerVistaPreviaCierreInventario(
     .lean();
 
   const productos = await Producto.find(filtroSede)
-    .select("codigo descripcion medida stock __v")
+    .select("codigo descripcion medida stock fechaIngreso categoria createdAt __v")
     .session(session)
     .lean();
 
