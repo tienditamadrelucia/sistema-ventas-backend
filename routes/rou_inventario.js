@@ -1,622 +1,247 @@
+
 import express from "express";
+import mongoose from "mongoose";
 import Inventario from "../models/dbInventario.js";
 import Producto from "../models/Producto.js";
-import Entrada from "../models/Entrada.js";
-import Salida from "../models/dbSalidas.js";
-import Vendidos from "../models/dbVendidos.js";
-import Ventas from "../models/dbVentas.js";
-import mongoose from "mongoose";
-import {
-  inventarioConApertura,
-  reporteInventarioConApertura,
-  stockRealConApertura
-} from "../controllers/inventarioConApertura.js";
-
-// Si ya tienes ventas, importa:
-//import Venta from "../models/ventas.js";
-// Si NO existe ventas aún, comenta esta línea
-
-const router = express.Router();
-
-router.get(
-  "/",
-  inventarioConApertura
-);
-
-router.get(
-  "/reporte",
-  reporteInventarioConApertura
-);
-
-router.get(
-  "/stock-real/:codigo",
-  stockRealConApertura
-);
-
-/*
-  GET /api/inventario?fecha=YYYY-MM-DD&categoria=ALB
-  Devuelve productos + tomas existentes + stock final del sistema
-*/
-router.get("/", async (req, res) => {
-  try {
-    const { categoria } = req.query;
-    const sede = req.query.sede || "TIENDITA";
-
-    const filtroSede =
-      sede === "MONASTERIO"
-        ? { sede: "MONASTERIO" }
-        : {
-            $or: [
-              { sede: "TIENDITA" },
-              { sede: { $exists: false } }
-            ]
-          };
-
-    const productos = await Producto.find({
-      categoria,
-      ...filtroSede
-    });
-
-    const productosReales = [];
-
-    for (const p of productos) {
-      const productoId = p._id;
-
-      const entradas = await Entrada.aggregate([
-        {
-          $match: {
-            productoId,
-            ...filtroSede
-          }
-        },
-        {
-          $group: {
-            _id: null,
-            total: { $sum: "$cantidad" }
-          }
-        }
-      ]);
-
-      const salidas = await Salida.aggregate([
-        {
-          $match: {
-            productoId,
-            ...filtroSede
-          }
-        },
-        {
-          $group: {
-            _id: null,
-            total: { $sum: "$cantidad" }
-          }
-        }
-      ]);
-
-      const vendidos = await Vendidos.aggregate([
-        {
-          $match: {
-            productoId,
-            ...filtroSede
-          }
-        },
-        {
-          $group: {
-            _id: null,
-            total: { $sum: "$cantidad" }
-          }
-        }
-      ]);
-
-      productosReales.push({
-        ...p.toObject(),
-        totalEntradas: entradas?.[0]?.total || 0,
-        totalSalidas: salidas?.[0]?.total || 0,
-        totalVendidos: vendidos?.[0]?.total || 0
-      });
+import {inventarioConApertura,reporteInventarioConApertura,stockRealConApertura} from "../controllers/inventarioConApertura.js";
+import {autenticar,comprobarAcceso,protegerEscrituras,fallo,validarSede,comprobarPeriodoTrasladado} from "../utils/controlCaja.js";
+import {traducirErrorTransaccion} from "../utils/transaccionCaja.js";
+import {saldoInventario} from "../utils/saldoInventario.js";
+const router=express.Router();
+const filtroSede=sede=>sede==="MONASTERIO"?{sede}:{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
+function validarFecha(fecha){
+  if(typeof fecha!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(fecha))throw fallo(400,"Fecha inválida.");
+  const dia=new Date(`${fecha}T00:00:00.000Z`);
+  if(!Number.isFinite(dia.getTime())||dia.toISOString().slice(0,10)!==fecha)throw fallo(400,"Fecha inválida.");
+  return fecha;
+}
+function finFecha(fecha){
+  validarFecha(fecha);
+  return new Date(new Date(`${fecha}T00:00:00.000Z`).getTime()+86400000);
+}
+function cantidadFisica(valor){
+  if(valor===null||valor===undefined||(typeof valor==="string"&&valor.trim()===""))return "";
+  if(typeof valor!=="number"&&(typeof valor!=="string"||!/^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/.test(valor.trim())))throw fallo(400,"Cantidad física inválida.");
+  const cantidad=Number(String(valor).replace(",","."));
+  if(!Number.isFinite(cantidad)||cantidad<0)throw fallo(400,"La cantidad física debe ser mayor o igual a cero.");
+  return cantidad;
+}
+function responderError(res,error){
+  console.error("Error inventario:",error);
+  const traducido=traducirErrorTransaccion(error);
+  const mensaje=traducido.estado?traducido.message:"No se pudo completar la operación de inventario.";
+  return res.status(traducido.estado||500).json({ok:false,error:mensaje,mensaje});
+}
+function accesoConsulta(req,res,next){
+  try{
+    comprobarAcceso(req,req.query.sede||"TIENDITA");
+    next();
+  }catch(error){return responderError(res,error);}
+}
+function administrador(req){
+  if(req.usuarioCaja?.rol!=="ADMINISTRADOR")throw fallo(403,"Esta operación está reservada al administrador.");
+}
+function alcanceGuardado(req){
+  const {fecha,sede}=req.body;
+  validarFecha(fecha);
+  validarSede(sede);
+  return [{fecha,sede}];
+}
+function filtroToma(fecha,categoria,sede){
+  validarFecha(fecha);
+  validarSede(sede);
+  if(typeof categoria!=="string"||!categoria.trim())throw fallo(400,"Seleccione una categoría.");
+  return {fecha,categoria,...filtroSede(sede)};
+}
+async function comprobarEditable(filtro,session){
+  if(await Inventario.exists({...filtro,cierre:"S"}).session(session))throw fallo(423,"Esta toma de inventario está cerrada.");
+  if(await Inventario.exists({...filtro,estado:"FINALIZADO"}).session(session))throw fallo(423,"Inventario finalizado. Solicite al administrador que lo reabra.");
+}
+async function alcanceRegistro(req){
+  if(!mongoose.isValidObjectId(req.params.id))throw fallo(400,"Identificador inválido.");
+  const registro=await Inventario.findById(req.params.id).session(req.cajaMongo);
+  if(!registro)throw fallo(404,"Toma de inventario no encontrada.");
+  req.registroInventario=registro;
+  return [{fecha:registro.fecha,sede:registro.sede||"TIENDITA"}];
+}
+async function existenciaServidor(producto,sede,fecha,session){
+  const saldo=await saldoInventario(producto,sede,session,{hasta:finFecha(fecha)});
+  if(typeof saldo.stockReal!=="number"||!Number.isFinite(saldo.stockReal))throw fallo(409,`Existencia sin confirmar: ${producto.descripcion}. ${(saldo.incidencias||[]).join(" ")}`);
+  return saldo.stockReal;
+}
+async function auditarInventario(req,accion,datos){
+  await mongoose.connection.db.collection("historialInventario").insertOne({
+    ...datos,
+    accion,
+    usuarioId:req.usuarioCaja._id,
+    rol:req.usuarioCaja.rol,
+    fechaHora:new Date()
+  },{session:req.cajaMongo});
+}
+router.get("/",autenticar,accesoConsulta,inventarioConApertura);
+router.get("/reporte",autenticar,accesoConsulta,reporteInventarioConApertura);
+router.get("/stock-real/:codigo",autenticar,accesoConsulta,stockRealConApertura);
+// CONSULTAR ESTADO
+router.get("/estado",autenticar,accesoConsulta,async(req,res)=>{
+  try{
+    const {fecha,categoria}=req.query;
+    const sede=req.query.sede||"TIENDITA";
+    const filtro=filtroToma(fecha,categoria,sede);
+    const registros=await Inventario.find(filtro).select("estado cierre finalizadoPor fechaFinalizacion stockFisico").lean();
+    let bloqueado=false;
+    let motivo="";
+    try{
+      await comprobarPeriodoTrasladado(fecha,sede,undefined);
+    }catch(error){
+      if(error.estado!==423)throw error;
+      bloqueado=true;
+      motivo=error.message;
     }
-
-    res.json({
-      ok: true,
-      productos: productosReales
-    });
-
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      ok: false,
-      mensaje: "Error cargando inventario"
-    });
-  }
+    let estado="NUEVO";
+    if(registros.length){
+      estado=registros.some(r=>r.estado==="FINALIZADO")?"FINALIZADO":registros.every(r=>r.estado==="EN_PROCESO")?"EN_PROCESO":"PENDIENTE_REVISION";
+    }
+    if(bloqueado||registros.some(r=>r.cierre==="S"))estado="CERRADO";
+    const finalizado=registros.find(r=>r.estado==="FINALIZADO");
+    return res.json({ok:true,estado,motivo,finalizadoPor:finalizado?.finalizadoPor||null,fechaFinalizacion:finalizado?.fechaFinalizacion||null});
+  }catch(error){return responderError(res,error);}
 });
-
-router.get("/buscar", async (req, res) => {
-  try {
-    const { fecha, categoria } = req.query;
-    const sede = req.query.sede || "TIENDITA";
-
-    const filtroSede =
-      sede === "MONASTERIO"
-        ? { sede: "MONASTERIO" }
-        : {
-            $or: [
-              { sede: "TIENDITA" },
-              { sede: { $exists: false } }
-            ]
-          };
-
-    // 1. Buscar inventario guardado de esta sede
-    const inventario = await Inventario.find({
-      fecha,
-      categoria,
-      ...filtroSede
+// BUSCAR TOMA GUARDADA
+router.get("/buscar",autenticar,accesoConsulta,async(req,res)=>{
+  try{
+    const {fecha,categoria}=req.query;
+    const sede=req.query.sede||"TIENDITA";
+    const filtro=filtroToma(fecha,categoria,sede);
+    const inventario=await Inventario.find(filtro).lean();
+    if(!inventario.length)return res.json([]);
+    const ids=inventario.map(i=>String(i.productoId)).filter(id=>mongoose.isValidObjectId(id));
+    const productos=await Producto.find({_id:{$in:ids},...filtroSede(sede)}).lean();
+    const mapa=new Map(productos.map(p=>[String(p._id),p]));
+    const resultado=inventario.map(item=>{
+      const prod=mapa.get(String(item.productoId));
+      return {_id:item._id,productoId:String(item.productoId),codigo:prod?.codigo??"",descripcion:prod?.descripcion||"",foto:prod?.foto||"",stockReal:item.stockReal,stockFisico:item.stockFisico??"",observacion:item.observacion||"",estado:item.estado||"PENDIENTE_REVISION",finalizadoPor:item.finalizadoPor||null,fechaFinalizacion:item.fechaFinalizacion||null,cierre:item.cierre||"N"};
     });
-
-    if (inventario.length === 0) {
-      return res.json([]);
-    }
-
-    // 2. Buscar productos relacionados
-    const productosIds = inventario.map(i => i.productoId);
-
-    const productos = await Producto.find({
-      _id: { $in: productosIds },
-      ...filtroSede
-    });
-
-    // 3. Unir inventario + productos
-    const resultado = inventario.map(item => {
-      const prod = productos.find(
-        p => p._id.toString() === item.productoId
-      );
-
-      return {
-        productoId: item.productoId,
-        codigo: prod?.codigo || "",
-        descripcion: prod?.descripcion || "",
-        foto: prod?.foto || "",
-        stockReal: item.stockReal,
-
-        stockFisico:
-          item.stockFisico === "" ||
-          item.stockFisico === null ||
-          item.stockFisico === undefined
-            ? ""
-            : Number(item.stockFisico),
-
-        observacion: item.observacion
-      };
-    });
-
-    resultado.sort((a, b) =>
-      String(a.codigo).localeCompare(
-        String(b.codigo),
-        "es",
-        { numeric: true }
-      )
-    );
-
-    res.json(resultado);
-
-  } catch (error) {
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
-  }
-});
-
-/*
-  POST /api/inventario
-  Crea una toma nueva
-*/
-router.post("/", async (req, res) => {
-  try {
-    const { fecha, productoId, stockSistema, stockFisico, observacion } = req.body;
-
-    const nuevo = await Inventario.create({
-      fecha,
-      productoId,
-      stockSistema,
-      stockFisico,
-      observacion
-    });
-
-    res.json({ ok: true, registro: nuevo });
-
-  } catch (error) {
-    console.error("Error POST inventario:", error);
-    res.status(500).json({ ok: false, mensaje: "Error registrando toma" });
-  }
-});
-
-router.get("/reporte", async (req, res) => {
-  try {
-    const { desde, hasta } = req.query;
-    const sede = req.query.sede || "TIENDITA";
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
-      return res.status(400).json({
-        ok: false,
-        mensaje: "Sede inválida"
-      });
-    }
-
-    const convertirFecha = (valor) => {
-      if (
-        typeof valor !== "string" ||
-        !/^\d{4}-\d{2}-\d{2}$/.test(valor)
-      ) {
-        return null;
-      }
-
-      const fecha = new Date(`${valor}T00:00:00.000Z`);
-
-      if (
-        !Number.isFinite(fecha.getTime()) ||
-        fecha.toISOString().slice(0, 10) !== valor
-      ) {
-        return null;
-      }
-
-      return fecha;
-    };
-
-    const inicio = convertirFecha(desde);
-    const ultimoDia = convertirFecha(hasta);
-
-    if (!inicio || !ultimoDia || inicio > ultimoDia) {
-      return res.status(400).json({
-        ok: false,
-        mensaje: "Seleccione un rango de fechas válido"
-      });
-    }
-
-    const finExclusivo = new Date(ultimoDia);
-    finExclusivo.setUTCDate(finExclusivo.getUTCDate() + 1);
-
-    const filtroSede =
-      sede === "MONASTERIO"
-        ? { sede: "MONASTERIO" }
-        : {
-            $or: [
-              { sede: "TIENDITA" },
-              { sede: { $exists: false } }
-            ]
-          };
-
-    const productos = await Producto.find(filtroSede)
-      .sort({ categoria: 1, codigo: 1 })
-      .lean();
-
-    const ids = productos.map((p) => p._id);
-
-    // Las existencias a una fecha incluyen todos los
-    // movimientos anteriores, no solo los del rango.
-    const sumarMovimientos = async (Modelo) => {
-      const filas = await Modelo.aggregate([
-        {
-          $match: {
-            productoId: { $in: ids },
-            fecha: { $lt: finExclusivo },
-            ...filtroSede
-          }
-        },
-        {
-          $group: {
-            _id: "$productoId",
-            cantidad: { $sum: "$cantidad" }
-          }
-        }
-      ]);
-
-      return new Map(
-        filas.map((fila) => [
-          String(fila._id),
-          Number(fila.cantidad)
-        ])
-      );
-    };
-
-    const entradas = await sumarMovimientos(Entrada);
-    const salidas = await sumarMovimientos(Salida);
-
-    // Usamos la fecha de la venta, porque los detalles
-    // vendidos pueden no tener un campo fecha.
-    // Incluye contado y crédito: ambos salen del inventario.
-    const ventas = await Ventas.find({
-      fecha: { $lt: finExclusivo },
-      tipoMovimiento: { $ne: "OTRO_INGRESO" },
-      ...filtroSede
-    })
-      .select("factura")
-      .lean();
-
-    const facturas = [
-      ...new Set(
-        ventas
-          .map((venta) => venta.factura)
-          .filter(
-            (factura) =>
-              factura !== null &&
-              factura !== undefined
-          )
-      )
-    ];
-
-    const vendidosAgrupados = await Vendidos.aggregate([
-      {
-        $match: {
-          productoId: { $in: ids },
-          factura: { $in: facturas },
-          ...filtroSede
-        }
-      },
-      {
-        $group: {
-          _id: "$productoId",
-          cantidad: { $sum: "$cantidad" }
-        }
-      }
-    ]);
-
-    const vendidos = new Map(
-      vendidosAgrupados.map((fila) => [
-        String(fila._id),
-        Number(fila.cantidad)
-      ])
-    );
-
-    const resultado = productos.map((producto) => {
-      const id = String(producto._id);
-
-      const stockReal =
-        Number(producto.stock || 0) +
-        (entradas.get(id) || 0) -
-        (salidas.get(id) || 0) -
-        (vendidos.get(id) || 0);
-
-      return {
-        _id: producto._id,
-        codigo: producto.codigo,
-        categoria: producto.categoria,
-        descripcion: producto.descripcion,
-        costo: producto.costo,
-        venta: producto.venta,
-        stockReal: Math.round(stockReal * 1000) / 1000
-      };
-    });
-
-    // Incluye existencias cero y negativas para que
-    // las diferencias no queden ocultas.
+    resultado.sort((a,b)=>String(a.codigo).localeCompare(String(b.codigo),"es",{numeric:true}));
     return res.json(resultado);
-  } catch (error) {
-    console.error("Error generando reporte de inventario:", error);
-
-    return res.status(500).json({
-      ok: false,
-      mensaje: "Error generando reporte de inventario"
-    });
-  }
+  }catch(error){return responderError(res,error);}
 });
-
-
-/*
-  PUT /api/inventario/:id
-  Edita una toma existente
-*/
-router.put("/:id", async (req, res) => {
-  try {
-    const { stockFisico, observacion } = req.body;
-
-    const actualizado = await Inventario.findByIdAndUpdate(
-      req.params.id,
-      { stockFisico, observacion },
-      { new: true }
-    );
-
-    res.json({ ok: true, registro: actualizado });
-
-  } catch (error) {
-    console.error("Error PUT Inventario:", error);
-    res.status(500).json({ ok: false, mensaje: "Error editando toma" });
-  }
-});
-
-/*
-  DELETE /api/Inventario/:id
-  Elimina una toma existente
-*/
-router.delete("/:id", async (req, res) => {
-  try {
-    await Inventario.findByIdAndDelete(req.params.id);
-    res.json({ ok: true });
-
-  } catch (error) {
-    console.error("Error DELETE inventario:", error);
-    res.status(500).json({ ok: false, mensaje: "Error eliminando toma" });
-  }
-});
-
-router.post("/guardar", async (req, res) => {
-  try {
-    const { fecha, categoria, items, sede } = req.body;
-
-    if (!fecha || !categoria || !sede) {
-      return res.status(400).json({
-        ok: false,
-        error: "Fecha, categoría y sede son obligatorios"
-      });
+// GUARDAR AVANCE O FINALIZAR
+router.post("/guardar",protegerEscrituras(alcanceGuardado,{permitirVerificada:true}),async(req,res)=>{
+  try{
+    const {fecha,categoria,items,sede,parcial=false}=req.body;
+    const session=req.cajaMongo;
+    const filtro=filtroToma(fecha,categoria,sede);
+    if(typeof parcial!=="boolean")throw fallo(400,"Tipo de guardado inválido.");
+    if(!Array.isArray(items)||!items.length)throw fallo(400,"No hay productos para guardar.");
+    await comprobarEditable(filtro,session);
+    const productos=await Producto.find({categoria,...filtroSede(sede)}).session(session).lean();
+    const mapa=new Map(productos.map(p=>[String(p._id),p]));
+    const registrados=new Set();
+    const anteriores=await Inventario.find(filtro).session(session).lean();
+    const mapaAnterior=new Map();
+    for(const anterior of anteriores){
+      const id=String(anterior.productoId);
+      if(mapaAnterior.has(id))throw fallo(409,"Existen registros duplicados en esta toma. Requiere revisión.");
+      if(!mapa.has(id))throw fallo(409,"La toma contiene productos que no coinciden con el catálogo actual.");
+      mapaAnterior.set(id,anterior);
     }
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
-      return res.status(400).json({
-        ok: false,
-        error: "Sede inválida"
-      });
+    let pendientes=0;
+    const estado=parcial?"EN_PROCESO":"FINALIZADO";
+    const fechaFinalizacion=parcial?null:new Date();
+    const finalizadoPor=parcial?null:req.usuarioCaja._id;
+    const nuevos=[];
+    for(const item of items){
+      if(!item||typeof item!=="object")throw fallo(400,"Registro inválido.");
+      const id=String(item.productoId||"");
+      const producto=mapa.get(id);
+      if(!producto)throw fallo(400,"Producto inválido para esta categoría o sede.");
+      if(registrados.has(id))throw fallo(400,`Producto repetido: ${producto.descripcion}`);
+      registrados.add(id);
+      let stockFisico;
+      try{stockFisico=cantidadFisica(item.stockFisico);}
+      catch{throw fallo(400,`Cantidad física inválida: ${producto.descripcion}`);}
+      if(stockFisico==="")pendientes++;
+      nuevos.push({fecha,categoria,sede,productoId:id,stockFisico,observacion:String(item.observacion||""),estado,finalizadoPor,fechaFinalizacion,cierre:"N"});
     }
-
-    const filtroSede =
-      sede === "MONASTERIO"
-        ? { sede: "MONASTERIO" }
-        : {
-            $or: [
-              { sede: "TIENDITA" },
-              { sede: { $exists: false } }
-            ]
-          };
-
-    // Borrar solamente la toma anterior de ESTA sede
-    await Inventario.deleteMany({
-      fecha,
-      categoria,
-      ...filtroSede
-    });
-
-    console.log(
-      `Borró inventario anterior de ${sede}: ${fecha} / ${categoria}`
-    );
-
-    // Insertar todos los registros identificando la sede
-    const nuevos = items.map(item => ({
-      fecha,
-      categoria,
-      sede,
-      productoId: item.productoId,
-      stockReal: item.stockReal,
-
-      stockFisico:
-        item.stockFisico === ""
-          ? ""
-          : Number(item.stockFisico),
-
-      observacion: item.observacion || ""
-    }));
-
-    await Inventario.insertMany(nuevos);
-
-    res.json({
-      ok: true,
-      mensaje: `Inventario de ${sede} guardado correctamente`
-    });
-
-  } catch (error) {
-    console.error("Error guardando inventario:", error);
-
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
-  }
-});
-
-router.get("/stock-real/:codigo", async (req, res) => {
-  try {
-    const codigo = Number(req.params.codigo);
-    const sede = req.query.sede || "TIENDITA";
-
-    // 1. Buscar producto
-    const producto = await Producto.findOne({ codigo, sede });
-
-    if (!producto) {
-      return res.status(404).json({
-        ok: false,
-        mensaje: "Producto no encontrado"
-      });
+    if(registrados.size!==productos.length)throw fallo(400,"La lista de productos está incompleta. Consulte nuevamente la categoría.");
+    if(!parcial&&pendientes>0)throw fallo(400,`Faltan ${pendientes} productos por contar. Registre 0 cuando no haya existencia.`);
+    for(const item of nuevos){
+      const anterior=mapaAnterior.get(item.productoId);
+      const producto=mapa.get(item.productoId);
+      item.stockReal=anterior?anterior.stockReal:await existenciaServidor(producto,sede,fecha,session);
+      if(typeof item.stockReal!=="number"||!Number.isFinite(item.stockReal))throw fallo(409,`Stock del sistema inválido: ${producto.descripcion}`);
     }
-
-    const productoId = producto._id;
-
-    // 2. Entradas de esta sede
-    const entradas = await Entrada.aggregate([
-      {
-        $match: {
-          productoId,
-          sede
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: "$cantidad" }
-        }
-      }
-    ]);
-
-    // 3. Salidas de esta sede
-    const salidas = await Salida.aggregate([
-      {
-        $match: {
-          productoId,
-          sede
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: "$cantidad" }
-        }
-      }
-    ]);
-
-    // 4. Ventas de esta sede
-    const ventas = await Vendidos.aggregate([
-      {
-        $match: {
-          productoId,
-          sede
-        }
-      },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: "$cantidad" }
-        }
-      }
-    ]);
-
-    const totalEntradas = entradas?.[0]?.total || 0;
-    const totalSalidas = salidas?.[0]?.total || 0;
-    const totalVentas = ventas?.[0]?.total || 0;
-
-    // 5. Calcular stock
-    const stockReal =
-      (producto.stock || 0) +
-      totalEntradas -
-      totalSalidas -
-      totalVentas;
-
-    return res.json({
-      ok: true,
-      sede,
-      codigo,
-      stockInicial: producto.stock || 0,
-      totalEntradas,
-      totalSalidas,
-      totalVentas,
-      stockReal
+    const operaciones=nuevos.map(item=>{
+      const anterior=mapaAnterior.get(item.productoId);
+      return anterior?{updateOne:{filter:{_id:anterior._id},update:{$set:item}}}:{insertOne:{document:item}};
     });
-
-  } catch (error) {
-    console.error("Error calculando stock real:", error);
-
-    return res.status(500).json({
-      ok: false,
-      mensaje: "Error calculando stock real"
-    });
-  }
+    await Inventario.bulkWrite(operaciones,{session});
+    if(!parcial){
+      await auditarInventario(req,"FINALIZACION",{fechaToma:new Date(`${fecha}T00:00:00.000Z`),sede,categoria,totalProductos:nuevos.length,pendientes:0});
+    }
+    return res.json({ok:true,parcial,pendientes,estado,fechaFinalizacion,mensaje:parcial?`Avance guardado. Pendientes: ${pendientes}`:"Inventario finalizado correctamente."});
+  }catch(error){return responderError(res,error);}
 });
-
-router.get("/debug-productos", async (req, res) => {
-  try {
-    const productos = await Producto.find({}); // ← TODOS los productos, TODOS los campos    
-    res.json(productos);
-  } catch (error) {
-    console.error("ERROR DEBUG PRODUCTOS:", error);
-    res.status(500).json({ ok: false, mensaje: "Error debug productos" });
-  }
+// REABRIR INVENTARIO
+router.post("/reabrir",protegerEscrituras(alcanceGuardado,{permitirVerificada:true}),async(req,res)=>{
+  try{
+    administrador(req);
+    const {fecha,categoria,sede}=req.body;
+    const session=req.cajaMongo;
+    const filtro=filtroToma(fecha,categoria,sede);
+    if(await Inventario.exists({...filtro,cierre:"S"}).session(session))throw fallo(423,"No se puede reabrir una toma de un mes cerrado.");
+    const anterior=await Inventario.findOne({...filtro,estado:"FINALIZADO"}).session(session).lean();
+    if(!anterior)throw fallo(409,"No existe una toma finalizada para reabrir.");
+    const resultado=await Inventario.updateMany(filtro,{$set:{estado:"EN_PROCESO",finalizadoPor:null,fechaFinalizacion:null}},{session});
+    await auditarInventario(req,"REAPERTURA",{fechaToma:new Date(`${fecha}T00:00:00.000Z`),sede,categoria,totalProductos:resultado.matchedCount,finalizadoPorAnterior:anterior.finalizadoPor||null,fechaFinalizacionAnterior:anterior.fechaFinalizacion||null});
+    return res.json({ok:true,estado:"EN_PROCESO",mensaje:"Inventario reabierto correctamente."});
+  }catch(error){return responderError(res,error);}
 });
-
-
-
+// REGISTRO INDIVIDUAL
+router.post("/",protegerEscrituras(alcanceGuardado,{permitirVerificada:true}),async(req,res)=>{
+  try{
+    const {fecha,productoId,stockFisico,observacion,sede}=req.body;
+    const session=req.cajaMongo;
+    if(!mongoose.isValidObjectId(productoId))throw fallo(400,"Producto inválido.");
+    const producto=await Producto.findOne({_id:productoId,...filtroSede(sede)}).session(session).lean();
+    if(!producto)throw fallo(404,"Producto no encontrado en esta sede.");
+    const filtro=filtroToma(fecha,producto.categoria,sede);
+    await comprobarEditable(filtro,session);
+    const cantidad=cantidadFisica(stockFisico);
+    if(cantidad==="")throw fallo(400,"Registre la cantidad física, incluyendo cero.");
+    if(await Inventario.exists({fecha,productoId:String(productoId),...filtroSede(sede)}).session(session))throw fallo(409,"Ya existe una toma para este producto y fecha.");
+    const existencia=await existenciaServidor(producto,sede,fecha,session);
+    const [registro]=await Inventario.create([{fecha,sede,categoria:producto.categoria,productoId:String(productoId),stockReal:existencia,stockFisico:cantidad,observacion:String(observacion||""),estado:"EN_PROCESO",cierre:"N"}],{session});
+    return res.json({ok:true,registro});
+  }catch(error){return responderError(res,error);}
+});
+// EDITAR REGISTRO INDIVIDUAL
+router.put("/:id",protegerEscrituras(alcanceRegistro,{permitirVerificada:true}),async(req,res)=>{
+  try{
+    const registro=req.registroInventario;
+    const fecha=registro.fecha.toISOString().slice(0,10);
+    const filtro=filtroToma(fecha,registro.categoria,registro.sede||"TIENDITA");
+    await comprobarEditable(filtro,req.cajaMongo);
+    const cantidad=cantidadFisica(req.body.stockFisico);
+    if(cantidad==="")throw fallo(400,"Registre la cantidad física, incluyendo cero.");
+    registro.stockFisico=cantidad;
+    registro.observacion=String(req.body.observacion||"");
+    registro.estado="EN_PROCESO";
+    await registro.save({session:req.cajaMongo});
+    return res.json({ok:true,registro});
+  }catch(error){return responderError(res,error);}
+});
+// ELIMINAR REGISTRO INDIVIDUAL
+router.delete("/:id",protegerEscrituras(alcanceRegistro,{permitirVerificada:true}),async(req,res)=>{
+  try{
+    administrador(req);
+    const registro=req.registroInventario;
+    const fecha=registro.fecha.toISOString().slice(0,10);
+    const filtro=filtroToma(fecha,registro.categoria,registro.sede||"TIENDITA");
+    await comprobarEditable(filtro,req.cajaMongo);
+    await auditarInventario(req,"ELIMINACION",{fechaToma:registro.fecha,sede:registro.sede||"TIENDITA",categoria:registro.categoria,registro:registro.toObject()});
+    await Inventario.deleteOne({_id:registro._id},{session:req.cajaMongo});
+    return res.json({ok:true,mensaje:"Toma eliminada correctamente."});
+  }catch(error){return responderError(res,error);}
+});
 export default router;
