@@ -14,7 +14,7 @@ import { tocarDias } from "../utils/transaccionCaja.js";
 import {
   aperturaDesdeInventario
 } from "../utils/aperturaDesdeInventario.js";
-import { saldoInventario } from "../utils/saldoInventario.js";
+
 import {
   fallo,
   comprobarAcceso
@@ -380,21 +380,7 @@ const basesConfirmadas = new Map(
 for (const base of aperturasGuardadas) {
   basesConfirmadas.set(String(base.productoId),base.stockInicial);
 }
-if (!anterior) {
-  for (const producto of productos) {
-    const id=String(producto._id);
-    if (basesConfirmadas.has(id)) continue;
-    const saldo=await saldoInventario(producto,sede,session,{hasta:inicio});
-    if (
-      saldo.fechaBase &&
-      saldo.incidencias.length===0 &&
-      Number.isFinite(saldo.stockReal) &&
-      saldo.stockReal>=0
-    ) {
-      basesConfirmadas.set(id,saldo.stockReal);
-    }
-  }
-}
+
 const baseParaCalculo = anterior || {
   detalles:[...basesConfirmadas].map(([productoId,stockFinal]) => ({
     productoId,stockFinal
