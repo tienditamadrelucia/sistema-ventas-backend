@@ -17,6 +17,7 @@ import {fallo,comprobarAcceso} from "../utils/controlCaja.js";
 const filtroSedeCierre=sede=>sede==="MONASTERIO"?{sede}:{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
 const modelos=[Entrada,Salida,Ventas,Gastos,Caja,Inventario,Ingresos];
 const tolerancia=0.000001;
+const excepciones=new Set([750,353,505,46,405,637,919]);
 const cantidadValida=v=>typeof v==="number"&&Number.isFinite(v)&&v>=0;
 const firmaVista=datos=>createHash("sha256").update(JSON.stringify([datos.sede,datos.anio,datos.mes,datos.tipoCierre,datos.detalles])).digest("hex");
 function periodoCierre(anio,mes){
@@ -113,6 +114,7 @@ function conciliarFisico(detalles,registros,productos,anterior,incidencias){
     fila.inventarioIds=[];
     fila.origenStockInicial=fila.baseConfirmada?(anterior?"CIERRE_ANTERIOR":"APERTURA_CONFIRMADA"):null;
     fila.conciliado=false;
+    fila.observacionConciliacion="";
     if(!registro||duplicados.has(fila.productoId)){
       incidencias.push({codigo:fila.codigo,motivo:"No existe un conteo físico único para este producto."});
       continue;
@@ -140,6 +142,16 @@ function conciliarFisico(detalles,registros,productos,anterior,incidencias){
     fila.inventarioIds=[String(registro._id)];
     if(!fila.baseConfirmada){
       const reconstruido=fisico-fila.entradas+fila.salidas+fila.ventasContado;
+      if(Number.isFinite(reconstruido)&&reconstruido<-tolerancia&&excepciones.has(fila.codigo)){
+        fila.stockInicial=null;
+        fila.stockTeorico=null;
+        fila.diferenciaInventario=null;
+        fila.stockFinal=fisico;
+        fila.origenStockInicial="APERTURA_DESCONOCIDA";
+        fila.observacionConciliacion="No existe apertura respaldada y los movimientos no permiten reconstruir una apertura no negativa. Se conserva el conteo físico finalizado; la diferencia histórica no es determinable.";
+        fila.conciliado=true;
+        continue;
+      }
       if(!Number.isFinite(reconstruido)||reconstruido<-tolerancia){
         incidencias.push({codigo:fila.codigo,motivo:"No se puede reconstruir una apertura inicial no negativa con los movimientos registrados."});
         continue;
@@ -208,6 +220,7 @@ export async function leerVistaPreviaCierreInventario(req,session){
   }
   const observaciones=[];
   const reconstruidos=detalles.filter(f=>f.origenStockInicial==="RECONSTRUIDO_DESDE_FISICO").length;
+  const desconocidos=detalles.filter(f=>f.origenStockInicial==="APERTURA_DESCONOCIDA").length;
   const diferencias=detalles.filter(f=>Number.isFinite(f.diferenciaInventario)&&Math.abs(f.diferenciaInventario)>tolerancia).length;
   const baseConfirmada=detalles.length>0&&detalles.every(f=>f.baseConfirmada);
   const conciliacionCompleta=especial&&detalles.length>0&&detalles.every(f=>f.conciliado);
@@ -227,11 +240,11 @@ export async function leerVistaPreviaCierreInventario(req,session){
   const datos={
     ok:true,soloLectura:true,estado:"VISTA_PREVIA",sede,anio,mes,fechaInicio:inicio,fechaFin:fin,
     cierreAnteriorId:anterior?._id||null,
-    origenBase:anterior?"CIERRE_ANTERIOR":reconstruidos?"APERTURA_RECONSTRUIDA":"APERTURA_CONFIRMADA",
+    origenBase:anterior?"CIERRE_ANTERIOR":desconocidos?"APERTURA_PARCIAL_DESCONOCIDA":reconstruidos?"APERTURA_RECONSTRUIDA":"APERTURA_CONFIRMADA",
     tipoCierre:especial?"CONCILIADO_FISICO":"ORDINARIO",
     fechaInventarioFisico:especial?fin:null,
     aperturaInventario:apertura,documentosCerradosAnteriores,baseConfirmada,conciliacionCompleta,
-    condicionesInventarioCumplidas,puedeCerrar,reconstruidos,diferencias,detalles,incidencias,observaciones,
+    condicionesInventarioCumplidas,puedeCerrar,reconstruidos,desconocidos,diferencias,detalles,incidencias,observaciones,
     mensaje:"Esta consulta no modifica stock ni documentos."
   };
   datos.firmaVistaPrevia=firmaVista(datos);
@@ -258,7 +271,7 @@ export async function confirmarCierreInventario(req,res){
   let session;
   try{
     if(req.usuarioCaja?.rol!=="ADMINISTRADOR")throw fallo(403,"Solo el administrador puede cerrar el mes.");
-    const {sede,anio,mes,claveOperacion,confirmar,confirmarConciliacion,firmaVistaPrevia}=req.body;
+    const {sede,anio,mes,claveOperacion,confirmar,confirmarConciliacion,confirmarAperturasDesconocidas,firmaVistaPrevia}=req.body;
     comprobarAcceso(req,sede);
     if(confirmar!==true)throw fallo(400,"Debe confirmar el cierre.");
     if(typeof claveOperacion!=="string"||!/^[a-zA-Z0-9_-]{16,100}$/.test(claveOperacion))throw fallo(400,"Clave de operación inválida.");
@@ -279,8 +292,9 @@ export async function confirmarCierreInventario(req,res){
         return;
       }
       if(!datos.puedeCerrar)throw fallo(409,"Existen inconsistencias pendientes. Revise la vista previa.");
-      if(especial&&confirmarConciliacion!==true)throw fallo(400,"Debe confirmar expresamente la conciliación física y las aperturas reconstruidas.");
+      if(especial&&confirmarConciliacion!==true)throw fallo(400,"Debe confirmar expresamente la conciliación física y las aperturas reconstruidas o desconocidas.");
       if(typeof firmaVistaPrevia!=="string"||firmaVistaPrevia!==datos.firmaVistaPrevia)throw fallo(409,"La vista previa no coincide con los datos actuales. Consulte nuevamente antes de cerrar.");
+      if(datos.desconocidos>0&&confirmarAperturasDesconocidas!==true)throw fallo(400,"Debe autorizar expresamente las aperturas históricas desconocidas.");
       const firmaOperacion=datos.firmaVistaPrevia;
       const [cierre]=await CierreInventario.create([{
         sede,anio:periodo.anio,mes:periodo.mes,
@@ -288,7 +302,7 @@ export async function confirmarCierreInventario(req,res){
         origenBase:datos.origenBase,tipoCierre:datos.tipoCierre,
         fechaInventarioFisico:datos.fechaInventarioFisico,
         cierreAnteriorId:datos.cierreAnteriorId,
-        observacionBase:especial?"Conciliación con inventario físico finalizado del 01/12/2026, realizado antes de los movimientos de diciembre. Las aperturas reconstruidas son valores matemáticos inferidos y no conteos históricos comprobados.":datos.cierreAnteriorId?"":"Apertura respaldada por inventario.",
+        observacionBase:especial?"Conciliación con inventario físico finalizado del 01/12/2026, realizado antes de los movimientos de diciembre. Las aperturas reconstruidas son valores matemáticos inferidos y no conteos históricos comprobados. Las aperturas desconocidas conservan saldo inicial, teórico y diferencia sin determinar.":datos.cierreAnteriorId?"":"Apertura respaldada por inventario.",
         detalles:datos.detalles,cerradoPor:req.usuarioCaja._id,claveOperacion,firmaOperacion
       }],{session});
       const filtro={...filtroSedeCierre(sede),fecha:{$gte:periodo.inicio,$lt:periodo.fin}};
@@ -306,7 +320,7 @@ export async function confirmarCierreInventario(req,res){
       }
       resultado={
         ok:true,cierreId:cierre._id,productos:datos.detalles.length,
-        reconstruidos:datos.reconstruidos,diferencias:datos.diferencias,
+        reconstruidos:datos.reconstruidos,desconocidos:datos.desconocidos,diferencias:datos.diferencias,
         mensaje:especial?"Noviembre cerrado y existencias físicas trasladadas a diciembre correctamente.":"Mes cerrado correctamente."
       };
     },{readConcern:{level:"snapshot"},writeConcern:{w:"majority"},readPreference:"primary"});

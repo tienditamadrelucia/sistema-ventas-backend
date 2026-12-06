@@ -14,7 +14,7 @@ const detalleSchema=new Schema({
   codigo:{type:Number,required:true},
   descripcion:{type:String,required:true},
   unidad:{type:String,default:""},
-  stockInicial:{...cantidad},
+  stockInicial:{...cantidadOpcional,min:0},
   entradas:{...cantidad},
   salidas:{...cantidad},
   ventasContado:{...cantidad},
@@ -25,9 +25,10 @@ const detalleSchema=new Schema({
   stockFinal:{...cantidad},
   origenStockInicial:{
     type:String,
-    enum:["CIERRE_ANTERIOR","APERTURA_CONFIRMADA","RECONSTRUIDO_DESDE_FISICO"],
+    enum:["CIERRE_ANTERIOR","APERTURA_CONFIRMADA","RECONSTRUIDO_DESDE_FISICO","APERTURA_DESCONOCIDA"],
     default:null
   },
+  observacionConciliacion:{type:String,trim:true,maxlength:2000,default:""},
   inventarioIds:[{type:Schema.Types.ObjectId,ref:"Inventario"}],
   versionProductoAntes:{type:Number,required:true,min:0}
 },{_id:false});
@@ -40,7 +41,7 @@ const cierreSchema=new Schema({
   fechaBaseStock:{type:Date,required:true},
   origenBase:{
     type:String,
-    enum:["CIERRE_ANTERIOR","APERTURA_CONFIRMADA","APERTURA_RECONSTRUIDA"],
+    enum:["CIERRE_ANTERIOR","APERTURA_CONFIRMADA","APERTURA_RECONSTRUIDA","APERTURA_PARCIAL_DESCONOCIDA"],
     required:true
   },
   tipoCierre:{
@@ -76,17 +77,27 @@ cierreSchema.pre("validate",function(){
   const tolerancia=0.000001;
   const coincide=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=tolerancia;
   const conciliado=this.tipoCierre==="CONCILIADO_FISICO";
+  const desconocidos=(this.detalles||[]).filter(f=>f.origenStockInicial==="APERTURA_DESCONOCIDA");
   if(this.fechaInicio?.getTime()!==inicio.getTime()||this.fechaFin?.getTime()!==fin.getTime()||this.fechaBaseStock?.getTime()!==inicio.getTime()){
     throw new Error("El período y la fecha base del stock no coinciden.");
   }
   if(this.origenBase==="CIERRE_ANTERIOR"&&!this.cierreAnteriorId){
     throw new Error("Debe indicar el cierre anterior que respalda la apertura.");
   }
-  if(["APERTURA_CONFIRMADA","APERTURA_RECONSTRUIDA"].includes(this.origenBase)&&(!this.observacionBase||this.cierreAnteriorId)){
+  if(["APERTURA_CONFIRMADA","APERTURA_RECONSTRUIDA","APERTURA_PARCIAL_DESCONOCIDA"].includes(this.origenBase)&&(!this.observacionBase||this.cierreAnteriorId)){
     throw new Error("La apertura inicial requiere una explicación y no puede señalar otro cierre.");
   }
-  if(this.origenBase==="APERTURA_RECONSTRUIDA"&&!conciliado){
-    throw new Error("La reconstrucción de apertura requiere un cierre conciliado.");
+  if(["APERTURA_RECONSTRUIDA","APERTURA_PARCIAL_DESCONOCIDA"].includes(this.origenBase)&&!conciliado){
+    throw new Error("La apertura reconstruida o desconocida requiere un cierre conciliado.");
+  }
+  if(desconocidos.length&&!conciliado){
+    throw new Error("Un cierre ordinario no admite aperturas desconocidas.");
+  }
+  if(this.origenBase==="APERTURA_PARCIAL_DESCONOCIDA"&&!desconocidos.length){
+    throw new Error("No existen productos con apertura desconocida.");
+  }
+  if(desconocidos.length&&!["APERTURA_PARCIAL_DESCONOCIDA","CIERRE_ANTERIOR"].includes(this.origenBase)){
+    throw new Error("Debe identificar las aperturas desconocidas en el origen del cierre.");
   }
   if(conciliado){
     if(this.sede!=="TIENDITA"||this.anio!==2026||this.mes!==11){
@@ -101,28 +112,60 @@ cierreSchema.pre("validate",function(){
   }else if(this.fechaInventarioFisico){
     throw new Error("Un cierre ordinario no admite una fecha de conciliación física.");
   }
+  const idsFisicos=new Set();
   for(const fila of this.detalles||[]){
-    const calculado=fila.stockInicial+fila.entradas-fila.salidas-fila.ventasContado;
-    if(!Number.isFinite(calculado)){
-      throw new Error(`Existencia calculada inválida para el producto ${fila.codigo}.`);
-    }
+    const desconocida=fila.origenStockInicial==="APERTURA_DESCONOCIDA";
     if(conciliado){
       if(!Number.isFinite(fila.stockFisico)||fila.stockFisico<0){
         throw new Error(`Falta confirmar el inventario físico del producto ${fila.codigo}.`);
       }
       if(!fila.inventarioIds?.length){
-        throw new Error(`Falta el respaldo del inventario físico del producto ${fila.codigo}.`);
+        throw new Error(`Falta el respaldo físico del producto ${fila.codigo}.`);
+      }
+      for(const id of fila.inventarioIds){
+        if(idsFisicos.has(String(id))){
+          throw new Error("Existen respaldos físicos repetidos.");
+        }
+        idsFisicos.add(String(id));
       }
       if(!fila.origenStockInicial){
         throw new Error(`Falta identificar el origen del saldo inicial del producto ${fila.codigo}.`);
       }
+      if(!coincide(fila.stockFisico,fila.stockFinal)){
+        throw new Error(`El saldo final del producto ${fila.codigo} no coincide con el inventario físico.`);
+      }
+      if(desconocida){
+        if(![750,353,505,46,405,637,919].includes(fila.codigo)){
+          throw new Error(`El producto ${fila.codigo} no está autorizado para esta conciliación excepcional.`);
+        }
+        if(fila.stockInicial!==null||fila.stockTeorico!==null||fila.diferenciaInventario!==null){
+          throw new Error(`El producto ${fila.codigo} tiene una apertura desconocida y no admite cantidades históricas inventadas.`);
+        }
+        if(!fila.observacionConciliacion){
+          throw new Error(`Falta explicar la apertura desconocida del producto ${fila.codigo}.`);
+        }
+        const reconstruido=fila.stockFisico-fila.entradas+fila.salidas+fila.ventasContado;
+        if(!Number.isFinite(reconstruido)||reconstruido>=-tolerancia){
+          throw new Error(`El producto ${fila.codigo} no cumple la condición de conciliación excepcional.`);
+        }
+        continue;
+      }
+    }
+    if(!Number.isFinite(fila.stockInicial)||fila.stockInicial<0){
+      throw new Error(`Falta una apertura válida para el producto ${fila.codigo}.`);
+    }
+    const calculado=fila.stockInicial+fila.entradas-fila.salidas-fila.ventasContado;
+    if(!Number.isFinite(calculado)){
+      throw new Error(`Existencia calculada inválida para el producto ${fila.codigo}.`);
+    }
+    if(conciliado){
       if(!coincide(calculado,fila.stockTeorico)){
         throw new Error(`El saldo teórico del producto ${fila.codigo} no coincide con sus movimientos.`);
       }
       if(!coincide(fila.stockFisico-fila.stockTeorico,fila.diferenciaInventario)){
         throw new Error(`La diferencia de inventario del producto ${fila.codigo} es incorrecta.`);
       }
-      if(!coincide(fila.stockTeorico+fila.diferenciaInventario,fila.stockFinal)||!coincide(fila.stockFisico,fila.stockFinal)){
+      if(!coincide(fila.stockTeorico+fila.diferenciaInventario,fila.stockFinal)){
         throw new Error(`El saldo final conciliado del producto ${fila.codigo} es incorrecto.`);
       }
       if(fila.origenStockInicial==="RECONSTRUIDO_DESDE_FISICO"&&!coincide(fila.diferenciaInventario,0)){
