@@ -2015,42 +2015,84 @@ function comprobarDespachoPedido(pedido, version) {
 // PREPARAR ARTÍCULOS DEL DESPACHO
 // =============================================
 
-function prepararArticulosDespacho(pedido, datos) {
-  if (entregaDirectaRubio(pedido)) {
-    throw fallo(409, "Este pedido se entrega directamente al cliente en Rubio.");
+// PREPARAR ARTÍCULO DEL PEDIDO
+async function prepararArticuloPedido(datos,session,sede) {
+  if (!datos || typeof datos!=="object" || Array.isArray(datos)) {
+    throw fallo(400,"Los datos del artículo no son válidos.");
   }
-  if (!Array.isArray(datos) || !datos.length || datos.length > 100) {
-    throw fallo(400, "Debe seleccionar los artículos a despachar.");
+  validarIdPedido(datos.productoId);
+  const producto=await Producto.findOne({
+    _id:datos.productoId,
+    disponibleParaPedidos:true,
+    ...filtroProductosPedido(sede)
+  }).session(session||null);
+  if (!producto) {
+    throw fallo(404,`El producto no existe o no está habilitado para pedidos en ${sede}.`);
   }
-  const identificadores = new Set();
-  const articulos = [];
-  for (const dato of datos) {
-    if (!dato || typeof dato !== "object" || Array.isArray(dato)) {
-      throw fallo(400, "Artículo de despacho inválido.");
+  if (!CATEGORIAS.includes(producto.categoriaPedido)) {
+    throw fallo(400,`El producto ${producto.descripcion} no tiene una categoría de pedido válida.`);
+  }
+  const categoria=producto.categoriaPedido;
+  const tipoFormulario=producto.tipoFormularioPedido||"GENERAL";
+  const articulo={
+    productoId:producto._id,
+    codigo:producto.codigo,
+    descripcion:producto.descripcion,
+    medida:producto.medida||"",
+    categoria,
+    tipoFormulario,
+    cantidad:cantidadPedido(datos.cantidad),
+    cantidadPreparada:0,
+    cantidadEnviada:0,
+    cantidadRecibida:0,
+    cantidadEntregada:0,
+    observaciones:textoPedido(datos.observaciones,2000),
+    fotografias:[]
+  };
+  // ORNAMENTOS
+  if (categoria==="ORNAMENTOS") {
+    articulo.color=textoPedido(datos.color,100);
+    articulo.talla=textoPedido(datos.talla,100);
+    articulo.medidasEspeciales=textoPedido(datos.medidasEspeciales,1000);
+    articulo.bordado=textoPedido(datos.bordado,1000);
+    if (tipoFormulario==="MANTEL") {
+      articulo.medidasAltar=prepararMedidasAltar(datos);
     }
-    const articuloId = validarIdPedido(dato.articuloId);
-    const clave = String(articuloId);
-    if (identificadores.has(clave)) {
-      throw fallo(400, "No puede repetir un artículo en el envío.");
+  }
+  // COMIDAS
+  if (categoria==="COMIDAS") {
+    if (["COMBO","EMPLATADO"].includes(tipoFormulario)) {
+      articulo.tipoCarne=opcionPedido(
+        datos.tipoCarne,
+        ["PERNIL","GALLINA","NO APLICA"],
+        "Debe seleccionar pernil o gallina."
+      );
     }
-    identificadores.add(clave);
-    const articulo = buscarArticuloPedido(pedido, articuloId);
-    const cantidad = cantidadPedido(dato.cantidad);
-    const pendienteDespacho = redondearCantidad(articulo.cantidad - articulo.cantidadEnviada);
-    if (cantidad > pendienteDespacho) {
-      throw fallo(409, `Solo puede despachar ${pendienteDespacho} de ${articulo.descripcion}.`);
+    if (tipoFormulario==="EMPLATADO") {
+      articulo.presentacion=opcionPedido(
+        datos.presentacion||"EMPLATADO CALIENTE",
+        ["EMPLATADO CALIENTE","SIN EMPLATAR FRÍO"],
+        "Seleccione una presentación válida."
+      );
     }
-    articulos.push({
-      articuloPedidoId: articulo._id,
-      productoId: articulo.productoId,
-      codigo: articulo.codigo,
-      descripcion: articulo.descripcion,
-      medida: articulo.medida,
-      cantidadEnviada: cantidad,
-      cantidadRecibida: 0,
-      observacionesEnvio: textoPedido(dato.observaciones, 1000),
-      observacionesRecepcion: ""
-    });
+    if (tipoFormulario==="PONCHE") {
+      articulo.sabor=textoPedido(datos.sabor,150,true);
+    }
+  }
+  validarCantidadesArticulo(articulo);
+  return articulo;
+}
+// PREPARAR TODOS LOS ARTÍCULOS
+async function prepararArticulosPedido(datos,session,sede) {
+  if (!Array.isArray(datos)||!datos.length) {
+    throw fallo(400,"Debe agregar al menos un artículo al pedido.");
+  }
+  if (datos.length>100) {
+    throw fallo(400,"El pedido no puede contener más de 100 artículos.");
+  }
+  const articulos=[];
+  for (const datosArticulo of datos) {
+    articulos.push(await prepararArticuloPedido(datosArticulo,session,sede));
   }
   return articulos;
 }
