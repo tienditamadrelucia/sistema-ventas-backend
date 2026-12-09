@@ -416,104 +416,112 @@ router.put("/ajustar-precios", async (req, res) => {
 // ==========================================
 // CONFIGURACIÓN DE PRODUCTOS PARA PEDIDOS
 // ==========================================
-const formulariosPedido = {
-  ORNAMENTOS: ["GENERAL", "ORNAMENTO", "MANTEL"],
-  MANUALIDADES: ["GENERAL"],
-  GRANJA: ["GENERAL"],
-  COMIDAS: ["GENERAL", "COMBO", "EMPLATADO", "PONCHE"]
+const formulariosPedido={
+  ORNAMENTOS:["GENERAL","ORNAMENTO","MANTEL"],
+  MANUALIDADES:["GENERAL"],
+  GRANJA:["GENERAL"],
+  COMIDAS:["GENERAL","COMBO","EMPLATADO","PONCHE"]
 };
-
-router.get("/configuracion-pedidos", autenticar, async (req, res) => {
+router.get("/configuracion-pedidos",autenticar,async(req,res)=>{
   try {
-    comprobarAcceso(req, "TIENDITA");
-    const productos = await Producto.find(filtroPorSede("TIENDITA"))
-      .select("codigo descripcion categoria medida foto disponibleParaPedidos categoriaPedido tipoFormularioPedido")
-      .sort({ categoria: 1, codigo: 1 });
-    return res.json({ ok: true, productos });
-  } catch (error) {
-    return res.status(error.estado || 500).json({
-      ok: false,
-      mensaje: error.message || "Error consultando productos para pedidos."
+    const sede=req.query.sede??"TIENDITA";
+    if (!["TIENDITA","MONASTERIO"].includes(sede)) {
+      return res.status(400).json({ok:false,mensaje:"Sede inválida."});
+    }
+    comprobarAcceso(req,sede);
+    const productos=await Producto.find(filtroPorSede(sede))
+      .select("codigo descripcion categoria medida foto disponibleParaPedidos categoriaPedido tipoFormularioPedido sede")
+      .sort({categoria:1,codigo:1});
+    return res.json({ok:true,sede,productos});
+  } catch(error) {
+    return res.status(error.estado||500).json({
+      ok:false,
+      mensaje:error.message||"Error consultando productos para pedidos."
     });
   }
 });
-
-router.put("/configuracion-pedidos", autenticar, async (req, res) => {
+router.put("/configuracion-pedidos",autenticar,async(req,res)=>{
   try {
-    comprobarAcceso(req, "TIENDITA");
-    if (req.usuarioCaja?.rol !== "ADMINISTRADOR") {
+    const sede=req.body?.sede??req.query?.sede??"TIENDITA";
+    if (!["TIENDITA","MONASTERIO"].includes(sede)) {
+      return res.status(400).json({ok:false,mensaje:"Sede inválida."});
+    }
+    if (req.query.sede!==undefined&&req.query.sede!==sede) {
+      return res.status(400).json({ok:false,mensaje:"Las sedes de la solicitud no coinciden."});
+    }
+    comprobarAcceso(req,sede);
+    if (req.usuarioCaja?.rol!=="ADMINISTRADOR") {
       return res.status(403).json({
-        ok: false,
-        mensaje: "Solo el administrador puede configurar productos para pedidos."
+        ok:false,
+        mensaje:"Solo el administrador puede configurar productos para pedidos."
       });
     }
-    const { productos, disponibleParaPedidos, categoriaPedido, tipoFormularioPedido } = req.body || {};
-    if (!Array.isArray(productos) || !productos.length || productos.length > 1000) {
+    const {productos,disponibleParaPedidos,categoriaPedido,tipoFormularioPedido}=req.body||{};
+    if (!Array.isArray(productos)||!productos.length||productos.length>1000) {
       return res.status(400).json({
-        ok: false,
-        mensaje: "Seleccione entre 1 y 1000 productos."
+        ok:false,
+        mensaje:"Seleccione entre 1 y 1000 productos."
       });
     }
-    if (productos.some(id => typeof id !== "string" || !/^[a-fA-F0-9]{24}$/.test(id))) {
+    if (productos.some(id=>typeof id!=="string"||!/^[a-fA-F0-9]{24}$/.test(id))) {
       return res.status(400).json({
-        ok: false,
-        mensaje: "Hay identificadores de productos inválidos."
+        ok:false,
+        mensaje:"Hay identificadores de productos inválidos."
       });
     }
-    if (typeof disponibleParaPedidos !== "boolean") {
+    if (typeof disponibleParaPedidos!=="boolean") {
       return res.status(400).json({
-        ok: false,
-        mensaje: "Indique si desea habilitar o deshabilitar los productos."
+        ok:false,
+        mensaje:"Indique si desea habilitar o deshabilitar los productos."
       });
     }
-    let categoria = "NINGUNA";
-    let formulario = "GENERAL";
+    let categoria="NINGUNA";
+    let formulario="GENERAL";
     if (disponibleParaPedidos) {
-      if (
-        !Object.hasOwn(formulariosPedido, categoriaPedido) ||
-        !formulariosPedido[categoriaPedido].includes(tipoFormularioPedido)
-      ) {
+      if (!Object.hasOwn(formulariosPedido,categoriaPedido)||
+          !formulariosPedido[categoriaPedido].includes(tipoFormularioPedido)) {
         return res.status(400).json({
-          ok: false,
-          mensaje: "La categoría o el formulario de pedidos no son válidos."
+          ok:false,
+          mensaje:"La categoría o el formulario de pedidos no son válidos."
         });
       }
-      categoria = categoriaPedido;
-      formulario = tipoFormularioPedido;
+      categoria=categoriaPedido;
+      formulario=tipoFormularioPedido;
     }
-    const ids = [...new Set(productos.map(id => id.toLowerCase()))];
-    const filtro = {
-      ...filtroPorSede("TIENDITA"),
-      _id: { $in: ids }
+    const ids=[...new Set(productos.map(id=>id.toLowerCase()))];
+    const filtro={
+      ...filtroPorSede(sede),
+      _id:{$in:ids}
     };
-    const encontrados = await Producto.countDocuments(filtro);
-    if (encontrados !== ids.length) {
+    const encontrados=await Producto.countDocuments(filtro);
+    if (encontrados!==ids.length) {
       return res.status(409).json({
-        ok: false,
-        mensaje: "Algunos productos no existen o no pertenecen a la Tiendita."
+        ok:false,
+        mensaje:`Algunos productos no existen o no pertenecen a ${sede}.`
       });
     }
-    const resultado = await Producto.updateMany(
+    const resultado=await Producto.updateMany(
       filtro,
       {
-        $set: {
+        $set:{
           disponibleParaPedidos,
-          categoriaPedido: categoria,
-          tipoFormularioPedido: formulario
+          categoriaPedido:categoria,
+          tipoFormularioPedido:formulario
         }
       },
-      { runValidators: true }
+      {runValidators:true}
     );
     return res.json({
-      ok: true,
-      mensaje: "Configuración de pedidos actualizada correctamente.",
-      seleccionados: ids.length,
-      modificados: resultado.modifiedCount
+      ok:true,
+      sede,
+      mensaje:`Configuración de pedidos actualizada correctamente en ${sede}.`,
+      seleccionados:ids.length,
+      modificados:resultado.modifiedCount
     });
-  } catch (error) {
-    return res.status(error.estado || 500).json({
-      ok: false,
-      mensaje: error.message || "Error configurando productos para pedidos."
+  } catch(error) {
+    return res.status(error.estado||500).json({
+      ok:false,
+      mensaje:error.message||"Error configurando productos para pedidos."
     });
   }
 });
