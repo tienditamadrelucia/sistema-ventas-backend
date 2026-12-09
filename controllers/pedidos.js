@@ -36,6 +36,16 @@ import {
 
 const TIENDITA = "TIENDITA";
 const MONASTERIO = "MONASTERIO";
+function filtroProductosPedido(sede){
+  return sede===TIENDITA
+    ? {$or:[{sede:TIENDITA},{sede:{$exists:false}}]}
+    : {sede:MONASTERIO};
+}
+function filtroProductosPedido(sede) {
+  return sede===TIENDITA
+    ? {$or:[{sede:TIENDITA},{sede:{$exists:false}}]}
+    : {sede:MONASTERIO};
+}
 
 function sedeOperacionPedido(req) {
   const sede = req.body?.sede ?? req.query?.sede ?? TIENDITA;
@@ -383,93 +393,19 @@ function prepararMedidasAltar(datos) {
 // PREPARAR ARTÍCULO DEL PEDIDO
 // =============================================
 
-async function prepararArticuloPedido(
-  datos,
-  session
-) {
-
-  if (
-    !datos ||
-    typeof datos !== "object" ||
-    Array.isArray(datos)
-  ) {
-
-    throw fallo(
-      400,
-      "Los datos del artículo no son válidos."
-    );
-
+async function prepararArticulosPedido(datos,session,sede) {
+  if (!Array.isArray(datos)||!datos.length) {
+    throw fallo(400,"Debe agregar al menos un artículo al pedido.");
   }
-
-  validarIdPedido(datos.productoId);
-
-  // Consultar el producto directamente
-  // desde el catálogo de la Tiendita.
-
-  const producto = await Producto.findOne({
-
-    _id: datos.productoId,
-    disponibleParaPedidos: true,
-    $or: [
-      { sede: TIENDITA },
-      { sede: { $exists: false } }
-  ]
-
-  }).session(session || null);
-
-  if (!producto) {
-
-    throw fallo(
-      404,
-      "El producto no existe o no está " +
-      "habilitado para pedidos en la Tiendita."
-    );
-
+  if (datos.length>100) {
+    throw fallo(400,"El pedido no puede contener más de 100 artículos.");
   }
-
-  if (
-    !CATEGORIAS.includes(
-      producto.categoriaPedido
-    )
-  ) {
-
-    throw fallo(
-      400,
-      `El producto ${producto.descripcion} ` +
-      "no tiene una categoría de pedido válida."
-    );
-
+  const articulos=[];
+  for (const datosArticulo of datos) {
+    articulos.push(await prepararArticuloPedido(datosArticulo,session,sede));
   }
-
-  const categoria = producto.categoriaPedido;
-
-  const tipoFormulario =
-    producto.tipoFormularioPedido || "GENERAL";
-
-  // -----------------------------------------
-  // DATOS GENERALES
-  // -----------------------------------------
-
-  const articulo = {
-    productoId: producto._id,
-    codigo: producto.codigo,
-    descripcion: producto.descripcion,
-    medida: producto.medida || "",
-    categoria,
-    tipoFormulario,
-    cantidad: cantidadPedido(
-      datos.cantidad
-    ),
-    cantidadPreparada: 0,
-    cantidadEnviada: 0,
-    cantidadRecibida: 0,
-    cantidadEntregada: 0,
-    observaciones: textoPedido(
-      datos.observaciones,
-      2000
-    ),
-    fotografias: []
-  };
+  return articulos;
+}
 
   // -----------------------------------------
   // ORNAMENTOS
@@ -547,10 +483,7 @@ async function prepararArticuloPedido(
 // PREPARAR TODOS LOS ARTÍCULOS
 // =============================================
 
-async function prepararArticulosPedido(
-  datos,
-  session
-) {
+async function prepararArticulosPedido(datos,session,sede) {
   if (
     !Array.isArray(datos) ||
     datos.length === 0
@@ -570,10 +503,7 @@ async function prepararArticulosPedido(
   const articulos = [];
   for (const datosArticulo of datos) {
     const articulo =
-      await prepararArticuloPedido(
-        datosArticulo,
-        session
-      );
+      await prepararArticuloPedido(datosArticulo,session,sede);
     articulos.push(articulo);
   }
   return articulos;
@@ -677,14 +607,9 @@ export async function productosParaPedidos(
 
   try {
 
-    sedeOperacionPedido(req);
-
-    const filtro = {
+    const sede = sedeOperacionPedido(req); const filtro = {
       disponibleParaPedidos: true,
-      $or: [
-      { sede: TIENDITA },
-      { sede: { $exists: false } }
-      ]
+      ...filtroProductosPedido(sede)
     
     };
 
@@ -779,7 +704,7 @@ export async function crearPedido(req, res) {
     }
     const pedido = await transaccionPedido(async session => {
       const datosCliente = await prepararClientePedido(datos, session);
-      const articulos = await prepararArticulosPedido(datos.articulos, session);
+      const articulos = await prepararArticulosPedido(datos.articulos,session,sede);
       const numero = await siguienteNumeroPedido(session);
       const nuevoPedido = new Pedido({
         numero,
@@ -1318,7 +1243,7 @@ export async function modificarPedido(req, res) {
       }
       // MODIFICAR ARTÍCULOS
       if (datos.articulos !== undefined) {
-        const nuevosArticulos = await prepararArticulosPedido(datos.articulos, session);
+        const nuevosArticulos = await prepararArticulosPedido(datos.articulos,session,sede);
         const identificadores = new Set();
         for (let i = 0; i < nuevosArticulos.length; i++) {
           const datosArticulo = datos.articulos[i];
