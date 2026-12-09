@@ -472,36 +472,6 @@ async function prepararArticulosPedido(datos,session,sede) {
 }
 
 // =============================================
-// PREPARAR TODOS LOS ARTÍCULOS
-// =============================================
-
-async function prepararArticulosPedido(datos,session,sede) {
-  if (
-    !Array.isArray(datos) ||
-    datos.length === 0
-  ) {
-    throw fallo(
-      400,
-      "Debe agregar al menos un artículo al pedido."
-    );
-  }
-  if (datos.length > 100) {
-    throw fallo(
-      400,
-      "El pedido no puede contener más de 100 artículos."
-    );
-  }
-
-  const articulos = [];
-  for (const datosArticulo of datos) {
-    const articulo =
-      await prepararArticuloPedido(datosArticulo,session,sede);
-    articulos.push(articulo);
-  }
-  return articulos;
-}
-
-// =============================================
 // VALIDAR ARTÍCULOS ANTES DE ENVIAR
 // =============================================
 
