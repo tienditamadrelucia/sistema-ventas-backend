@@ -485,11 +485,18 @@ export async function crearDocumento(
     session
   );
 
-  const referencia =
-    await siguienteReferenciaDocumento(
-      tipo,
-      session
-    );
+  if(tipo==="ENTRADA"){
+  const existente=await DocumentoInventario.findOne({
+    tipo,
+    sede,
+    fecha,
+    motivo
+  }).select("referencia estado cierre").session(session).lean();
+  if(existente){
+    throw fallo(409,`Ya existe la entrada ${existente.referencia} para esta fecha y motivo. Busque el documento y utilice VER DETALLE para agregar o modificar productos.`);
+  }
+}
+const referencia=await siguienteReferenciaDocumento(tipo,session);
 
   const configHuevos = await ConfiguracionHuevos
     .findById("HUEVOS")
@@ -1302,16 +1309,9 @@ async function cambiarArticulo(
     session
   );
 
-  if (
-    !["ADMINISTRADOR", "SUPERVISOR"].includes(
-      req.usuarioCaja?.rol
-    )
-  ) {
-    throw fallo(
-      403,
-      "La corrección corresponde al administrador o al supervisor."
-    );
-  }
+  if(documento.tipo!=="ENTRADA"&&!["ADMINISTRADOR","SUPERVISOR"].includes(req.usuarioCaja?.rol)){
+  throw fallo(403,"La corrección de salidas corresponde al administrador o al supervisor.");
+}
 
   if (documento.estado !== "PENDIENTE") {
     throw fallo(
@@ -1591,3 +1591,87 @@ export const eliminarArticulo = (
   req,
   session
 ) => cambiarArticulo(req, session, true);
+
+export async function agregarArticulo(req,session){
+  const documento=await cargarDocumentoParaCambiar(req,session);
+  if(documento.tipo!=="ENTRADA"){
+    throw fallo(403,"Esta operación corresponde únicamente a entradas.");
+  }
+  if(documento.estado!=="PENDIENTE"){
+    throw fallo(409,"El documento está verificado. Debe reabrirlo antes de modificarlo.");
+  }
+  if(documento.cierre==="S"){
+    throw fallo(423,"El documento pertenece a un período cerrado.");
+  }
+  if(documento.motivo==="AJUSTE") exigirAdministrador(req);
+  const productoId=identificador(req.body?.productoId);
+  const cantidad=req.body?.cantidad;
+  if(typeof cantidad!=="number"||!Number.isFinite(cantidad)||cantidad<=0){
+    throw fallo(400,"Ingrese una cantidad mayor que cero.");
+  }
+  if(documento.detalles.length>=200){
+    throw fallo(400,"El documento alcanzó el máximo de 200 artículos.");
+  }
+  if(documento.detalles.some(fila=>String(fila.productoId)===String(productoId))){
+    throw fallo(409,"Este producto ya está registrado. Utilice MODIFICAR para corregir su cantidad.");
+  }
+  const fecha=documento.fecha.toISOString().slice(0,10);
+  await comprobarDiaHuevos(fecha,documento.sede,session);
+  await comprobarArticulosDocumento(documento,session);
+  const producto=await Producto.findById(productoId).session(session).lean();
+  if(!producto||(producto.sede||"TIENDITA")!==documento.sede){
+    throw fallo(400,"El producto no pertenece a la sede del documento.");
+  }
+  const config=await ConfiguracionHuevos.findById("HUEVOS").session(session).lean();
+  const idsHuevos=config?[config.productoMonasterioId,config.productoTienditaId].map(String):[];
+  if(idsHuevos.includes(String(productoId))){
+    throw fallo(409,"Registre este producto desde el módulo de huevos.");
+  }
+  const controlado=await Entrada.findOne({
+    productoId,
+    $or:[{loteId:{$ne:null}},{produccionId:{$ne:null}}]
+  }).select("_id").session(session).lean();
+  if(controlado){
+    throw fallo(409,"Este producto tiene seguimiento por lote. Regístrelo desde su módulo.");
+  }
+  const produccion=documento.motivo==="PRODUCCIÓN DEL MONASTERIO";
+  if(produccion&&producto.origen!=="PRODUCCION_MONASTERIO"){
+    throw fallo(400,"El producto no está marcado como producción del Monasterio.");
+  }
+  await Producto.updateOne({_id:productoId},{$inc:{__v:1}},{session});
+  const antes=documento.toObject();
+  const movimiento=new Entrada({
+    fecha:documento.fecha,
+    sede:documento.sede,
+    categoria:producto.categoria||"",
+    productoId,
+    codigo:producto.codigo,
+    cantidad,
+    observacion:documento.motivo,
+    precioCompra:produccion?0:null,
+    precioVenta:produccion?Number(producto.venta||0):null
+  });
+  await movimiento.save({session});
+  documento.detalles.push({
+    productoId,
+    codigo:producto.codigo,
+    descripcion:producto.descripcion,
+    categoria:producto.categoria||"",
+    unidad:producto.medida||"",
+    cantidad,
+    entradaId:movimiento._id,
+    ...(produccion?{precioVenta:Number(producto.venta||0)}:{})
+  });
+  await documento.save({session});
+  await auditarDocumento(req,session,"AGREGAR_ARTICULO",antes,documento.toObject(),{
+    productoAgregadoId:productoId,
+    claveOperacion:req.body.claveOperacion
+  });
+  return {
+    ok:true,
+    id:String(documento._id),
+    referencia:documento.referencia,
+    version:documento.__v,
+    mensaje:"Producto agregado correctamente a la entrada."
+  };
+}
