@@ -7,7 +7,7 @@ const entradaSchema = new mongoose.Schema(
       required: true
     },
 
-    categoria: {
+    categoria: { 
       type: String
     },
 

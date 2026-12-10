@@ -19,7 +19,7 @@ const filtroPorSede = (sede) => {
       { sede: { $exists: false } }
     ]
   };
-};
+}; 
 
 // -------------------------------------------------------------
 // GET paginado (incluye costo y venta del producto)
@@ -459,4 +459,68 @@ router.get("/reporte", async (req, res) => {
     });
   }
 });
+
+// LISTADO DE ENTRADAS AGRUPADAS POR DÍA
+router.get("/dias",async(req,res)=>{
+  try{
+    const sede=req.query.sede||"TIENDITA";
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
+      return res.status(400).json({ok:false,error:"Sede inválida."});
+    }
+    const page=Math.max(1,parseInt(req.query.page)||1);
+    const limit=Math.min(100,Math.max(1,parseInt(req.query.limit)||20));
+    const resultado=await Entrada.aggregate([
+      {$match:filtroPorSede(sede)},
+      {$group:{
+        _id:{$dateToString:{format:"%Y-%m-%d",date:"$fecha",timezone:"UTC"}},
+        articulos:{$sum:1},
+        cerrados:{$sum:{$cond:[{$eq:["$cierre","S"]},1,0]}}
+      }},
+      {$sort:{_id:-1}},
+      {$facet:{
+        dias:[{$skip:(page-1)*limit},{$limit:limit}],
+        total:[{$count:"cantidad"}]
+      }}
+    ]);
+    const total=resultado[0]?.total[0]?.cantidad||0;
+    const dias=(resultado[0]?.dias||[]).map(d=>({
+      fecha:d._id,
+      articulos:d.articulos,
+      cerrado:d.articulos===d.cerrados,
+      parcialmenteCerrado:d.cerrados>0&&d.cerrados<d.articulos
+    }));
+    return res.json({ok:true,dias,total,page,totalPages:Math.max(1,Math.ceil(total/limit))});
+  }catch(error){
+    console.error("Error consultando días:",error);
+    return res.status(500).json({ok:false,error:"No se pudieron consultar las entradas diarias."});
+  }
+});
+// CONSULTAR TODOS LOS ARTÍCULOS DE UN DÍA
+router.get("/dia",async(req,res)=>{
+  try{
+    const {fecha,sede="TIENDITA"}=req.query;
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
+      return res.status(400).json({ok:false,error:"Sede inválida."});
+    }
+    if(typeof fecha!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(fecha)){
+      return res.status(400).json({ok:false,error:"Fecha inválida."});
+    }
+    const desde=new Date(`${fecha}T00:00:00.000Z`);
+    if(!Number.isFinite(desde.getTime())||desde.toISOString().slice(0,10)!==fecha){
+      return res.status(400).json({ok:false,error:"Fecha inválida."});
+    }
+    const hasta=new Date(desde);
+    hasta.setUTCDate(hasta.getUTCDate()+1);
+    const entradas=await Entrada.find({
+      ...filtroPorSede(sede),
+      fecha:{$gte:desde,$lt:hasta}
+    }).populate("productoId","codigo descripcion categoria costo venta sede")
+      .sort({categoria:1,codigo:1,createdAt:1}).lean();
+    return res.json({ok:true,fecha,sede,entradas});
+  }catch(error){
+    console.error("Error consultando entrada diaria:",error);
+    return res.status(500).json({ok:false,error:"No se pudo consultar la entrada del día."});
+  }
+});
+
 export default router;

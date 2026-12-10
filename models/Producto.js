@@ -22,4 +22,4 @@ const ProductoSchema=new mongoose.Schema({
   tipoFormularioPedido:{type:String,enum:["GENERAL","ORNAMENTO","MANTEL","COMBO","EMPLATADO","PONCHE"],default:"GENERAL"}
 });
 ProductoSchema.index({sede:1,codigo:1},{unique:true});
-export default mongoose.model("Producto",ProductoSchema);
+export default mongoose.model("Producto",ProductoSchema); 
