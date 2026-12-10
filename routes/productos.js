@@ -22,7 +22,7 @@ const filtroPorSede = (sede) => {
   return {
     $or: [
       { sede: "TIENDITA" },
-      { sede: { $exists: false } }
+      { sede: { $exists: false } } 
     ]
   };
 };
@@ -265,10 +265,7 @@ router.post("/", async (req, res) => {
       valorParticipacion
     });
 
-    await nuevo.save();
-
-    await ordenarProductosDB();
-
+    await nuevo.save();  
     return res.json({
       ok: true,
       producto: nuevo
