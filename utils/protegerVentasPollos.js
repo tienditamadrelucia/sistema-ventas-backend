@@ -11,4 +11,4 @@ export async function protegerVentasPollos({factura,sede,session}){
   if(vinculados){
     throw fallo(409,"Esta factura contiene ventas de pollo vinculadas a un lote. Su modificación requiere una conciliación administrativa.");
   }
-}
+} 
