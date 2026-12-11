@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
-
+import {protegerVentasPollos} from "../utils/protegerVentasPollos.js";
 import Ventas from "../models/dbVentas.js";
 import Vendidos from "../models/dbVendidos.js";
 import Moneda from "../models/dbMoneda.js";
@@ -960,14 +960,13 @@ pago.set(pagoDatos);
     await venta.save({ session });
 
     // REEMPLAZAR LOS RENGLONES AL CORREGIR UNA VENTA
-    if (existente) {
-      await Vendidos
-        .deleteMany({
-          factura,
-          ...porSede(sede)
-        })
-        .session(session);
-    }
+if(existente){
+  await protegerVentasPollos({factura,sede,session});
+  await Vendidos.deleteMany({
+    factura,
+    ...porSede(sede)
+  }).session(session);
+}
 
     // GUARDAR PRODUCTOS, COSTOS Y ASIGNACIONES DE HUEVOS
     for (const linea of lineas) {

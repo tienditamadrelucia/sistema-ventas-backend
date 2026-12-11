@@ -11,7 +11,7 @@ import {obtenerGastosLote,buscarGastosAsignables} from "../controllers/gastosLot
 import {asignarGastoLote} from "../controllers/asignarGastoLote.js";
 import {crearGastoLote} from "../controllers/crearGastoLote.js";
 import {obtenerConsumoLote,registrarConsumoLote} from "../controllers/consumoLote.js";
-import {consultarVentasPollosPendientes} from "../controllers/conciliarVentasPollos.js";
+import {consultarVentasPollosPendientes,guardarConciliacionVentasPollos} from "../controllers/conciliarVentasPollos.js";
 const router=express.Router();
 // SEGURIDAD
 router.use(autenticar);
@@ -25,6 +25,7 @@ router.use((req,res,next)=>{
 });
 // CONCILIACIÓN DE VENTAS DE POLLOS
 router.get("/conciliacion-ventas",consultarVentasPollosPendientes);
+router.post("/conciliacion-ventas",guardarConciliacionVentasPollos);
 // CONSULTAR LOTES
 router.get("/",async(req,res)=>{
   try{
