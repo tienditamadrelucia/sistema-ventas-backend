@@ -5,7 +5,7 @@ export async function protegerVentasPollos({factura,sede,session}){
   if(factura===undefined||factura===null)return;
   const vinculados=await Vendidos.findOne({
     ...filtroSedeStock(sede),
-    factura,
+    factura, 
     loteId:{$exists:true,$ne:null}
   }).select("_id").session(session).lean();
   if(vinculados){
