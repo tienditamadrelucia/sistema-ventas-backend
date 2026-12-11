@@ -8,7 +8,7 @@ import Producto from "../models/Producto.js";
 import Tasas from "../models/dbTasas.js";
 import Contador from "../models/Contador.js";
 import {
-  diaComercial,
+  diaComercial, 
   fallo,
   responderFallo
 } from "../utils/controlCaja.js";
