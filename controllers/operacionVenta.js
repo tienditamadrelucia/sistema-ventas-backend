@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
-import {protegerVentasPollos} from "./utils/protegerVentasPollos.js";
+
 import Ventas from "../models/dbVentas.js";
 import Vendidos from "../models/dbVendidos.js";
 import Moneda from "../models/dbMoneda.js";
@@ -20,6 +20,19 @@ import {
 import {
   advertenciasInventarioVenta
 } from "../utils/advertenciasInventarioVenta.js";
+
+async function protegerVentasPollos({factura,sede,session}){
+  if(factura===undefined||factura===null)return;
+  const filtroSede=sede==="MONASTERIO"?{sede}:{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
+  const vinculados=await Vendidos.findOne({
+    ...filtroSede,
+    factura,
+    loteId:{$exists:true,$ne:null}
+  }).select("_id").session(session).lean();
+  if(vinculados){
+    throw fallo(409,"Esta factura contiene ventas de pollo vinculadas a un lote. Su modificación requiere una conciliación administrativa.");
+  }
+}
 
 const porSede = (sede) =>
   sede === "MONASTERIO"
