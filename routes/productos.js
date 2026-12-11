@@ -1,5 +1,6 @@
 import express from "express";
 import Producto from "../models/Producto.js";
+import { saldoInventario } from "../utils/saldoInventario.js";
 import vendidos from "../models/dbVendidos.js";
 import Entrada from "../models/Entrada.js";
 import dbSalidas from "../models/dbSalidas.js";
@@ -673,6 +674,64 @@ router.put("/:id", async (req, res) => {
     return res.status(500).json({
       ok: false,
       error: "Error actualizando producto"
+    });
+  }
+});
+
+router.get("/consulta-existencia",autenticar,async(req,res)=>{
+  try{
+    const sede=req.query.sede;
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
+      return res.status(400).json({ok:false,mensaje:"Sede inválida."});
+    }
+    comprobarAcceso(req,sede);
+    const busqueda=String(req.query.buscar||"").trim();
+    const categoria=String(req.query.categoria||"").trim();
+    if(busqueda.length>100){
+      return res.status(400).json({ok:false,mensaje:"Búsqueda demasiado larga."});
+    }
+    const filtro={...filtroPorSede(sede)};
+    if(categoria)filtro.categoria=categoria;
+    if(busqueda){
+      const texto=busqueda.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+      const condiciones=[{descripcion:{$regex:texto,$options:"i"}}];
+      if(/^\d+$/.test(busqueda)){
+        condiciones.push({codigo:Number(busqueda)});
+      }
+      filtro.$and=[{$or:condiciones}];
+    }
+    const pagina=Math.max(1,parseInt(req.query.pagina,10)||1);
+    const limite=20;
+    const total=await Producto.countDocuments(filtro);
+    const productos=await Producto.find(filtro)
+      .sort({descripcion:1,codigo:1})
+      .skip((pagina-1)*limite)
+      .limit(limite)
+      .lean();
+    const resultados=[];
+    for(const producto of productos){
+      const saldo=await saldoInventario(producto,sede,null);
+      resultados.push({
+        _id:producto._id,
+        codigo:producto.codigo,
+        descripcion:producto.descripcion,
+        categoria:producto.categoria,
+        medida:producto.medida,
+        venta:producto.venta,
+        stockReal:Number.isFinite(saldo.stockReal)?saldo.stockReal:null,
+        incidencias:saldo.incidencias||[]
+      });
+    }
+    res.set("Cache-Control","no-store");
+    return res.json({
+      ok:true,sede,productos:resultados,total,pagina,
+      paginas:Math.max(1,Math.ceil(total/limite))
+    });
+  }catch(error){
+    console.error("Error consultando existencias:",error);
+    return res.status(error.estado||500).json({
+      ok:false,
+      mensaje:error.estado?error.message:"No se pudieron consultar las existencias."
     });
   }
 });
