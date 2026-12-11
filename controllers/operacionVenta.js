@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
-import {protegerVentasPollos} from "../utils/protegerVentasPollos.js";
+import {protegerVentasPollos} from "./utils/protegerVentasPollos.js";
 import Ventas from "../models/dbVentas.js";
 import Vendidos from "../models/dbVendidos.js";
 import Moneda from "../models/dbMoneda.js";
