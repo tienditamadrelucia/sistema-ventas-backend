@@ -13,7 +13,12 @@ import {
   siguienteNumeroPedido,
   formatoNumeroPedido
 } from "../utils/numeracionPedidos.js";
-
+import Entrada from "../models/Entrada.js";
+import DocumentoInventario from "../models/DocumentoInventario.js";
+import {comprobarPeriodoTrasladado,comprobarAbierta} from "../utils/controlCaja.js";
+import {tocarDias} from "../utils/transaccionCaja.js";
+import {siguienteReferenciaDocumento} from "../utils/operacionDocumentoInventario.js";
+import {configuracionHuevos} from "../utils/inventarioHuevos.js";
 import {
   responsablePedido, validarIdPedido, cantidadPedido,
   redondearCantidad, fechaHoraVenezuela, mostrarFechaPedido,
@@ -2593,6 +2598,132 @@ function comprobarRecepcionTiendita(
 
   }
 
+}
+
+async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,responsable,fechaRecepcion,session){
+  if(pedido.sedeOrigen!==TIENDITA)return;
+  const recibidos=articulosRecibidos.filter(a=>a.cantidadRecibida>0);
+  if(!recibidos.length)return;
+  const dia=new Intl.DateTimeFormat("sv-SE",{
+    timeZone:"America/Caracas",
+    year:"numeric",month:"2-digit",day:"2-digit"
+  }).format(fechaRecepcion);
+  const fecha=new Date(`${dia}T00:00:00.000Z`);
+  const motivo="PRODUCCIÓN DEL MONASTERIO";
+  await tocarDias([{fecha:dia,sede:TIENDITA}],session);
+  await comprobarPeriodoTrasladado(dia,TIENDITA,session);
+  await comprobarAbierta(dia,TIENDITA,session);
+  const configHuevos=await configuracionHuevos(session);
+  const idsHuevos=configHuevos?[
+    configHuevos.productoMonasterioId,
+    configHuevos.productoTienditaId
+  ].map(String):[];
+  const movimientos=[];
+  for(const recibido of recibidos){
+    const articulo=buscarArticuloPedido(pedido,recibido.articuloPedidoId);
+    const producto=await Producto.findOne({
+      _id:articulo.productoId,
+      ...filtroProductosPedido(TIENDITA)
+    }).session(session).lean();
+    if(!producto){
+      throw fallo(409,`El producto ${articulo.codigo} - ${articulo.descripcion} ya no existe en el inventario de la Tiendita.`);
+    }
+    if(idsHuevos.includes(String(producto._id)))continue;
+    const controlado=await Entrada.exists({
+      productoId:producto._id,
+      $or:[
+        {loteId:{$ne:null}},
+        {produccionId:{$ne:null}},
+        {envioId:{$ne:null}}
+      ]
+    }).session(session);
+    if(controlado)continue;
+    const duplicado=await Entrada.exists({
+      despachoPedidoId:envio._id,
+      articuloPedidoId:articulo._id
+    }).session(session);
+    if(duplicado){
+      throw fallo(409,`El producto ${producto.codigo} de este despacho ya tiene una entrada registrada.`);
+    }
+    movimientos.push({producto,articulo,recibido});
+  }
+  if(!movimientos.length)return;
+  let documento=await DocumentoInventario.findOne({
+    tipo:"ENTRADA",
+    sede:TIENDITA,
+    fecha,
+    motivo
+  }).session(session);
+  if(documento){
+    if(documento.cierre==="S"){
+      throw fallo(423,"La entrada de producción del día pertenece a un período cerrado.");
+    }
+    if(documento.estado==="VERIFICADO"){
+      throw fallo(409,"La entrada de producción del día está verificada. Solicite a la administradora que la reabra antes de recibir el pedido.");
+    }
+    if(documento.detalles.length+movimientos.length>200){
+      throw fallo(409,"La entrada del día superaría el máximo de 200 artículos.");
+    }
+  }else{
+    if(movimientos.length>200){
+      throw fallo(409,"El despacho supera el máximo de artículos permitido.");
+    }
+    const referencia=await siguienteReferenciaDocumento("ENTRADA",session);
+    documento=new DocumentoInventario({
+      tipo:"ENTRADA",
+      referencia,
+      fecha,
+      sede:TIENDITA,
+      motivo,
+      observaciones:"Entradas de producción del Monasterio.",
+      registradoPor:responsable.usuarioId,
+      estado:"PENDIENTE",
+      detalles:[],
+      claveOperacion:`PEDIDOS-${envio._id}`,
+      firmaOperacion:`RECEPCION-PEDIDOS-${envio._id}`
+    });
+  }
+  for(const {producto,articulo,recibido} of movimientos){
+    await Producto.updateOne(
+      {_id:producto._id},
+      {$inc:{__v:1}},
+      {session}
+    );
+    const vinculacion={
+      pedidoId:pedido._id,
+      despachoPedidoId:envio._id,
+      articuloPedidoId:articulo._id,
+      numeroPedido:pedido.numero,
+      numeroDespachoPedido:envio.numeroEnvio
+    };
+    const precioVenta=Number(producto.venta||0);
+    const entrada=new Entrada({
+      fecha,
+      sede:TIENDITA,
+      categoria:producto.categoria||"",
+      productoId:producto._id,
+      codigo:producto.codigo,
+      cantidad:recibido.cantidadRecibida,
+      observacion:motivo,
+      precioCompra:0,
+      precioVenta,
+      ...vinculacion,
+      responsableRecepcion:responsable
+    });
+    await entrada.save({session});
+    documento.detalles.push({
+      productoId:producto._id,
+      codigo:producto.codigo,
+      descripcion:producto.descripcion,
+      categoria:producto.categoria||"",
+      unidad:producto.medida||"",
+      cantidad:recibido.cantidadRecibida,
+      precioVenta,
+      entradaId:entrada._id,
+      ...vinculacion
+    });
+  }
+  await documento.save({session});
 }
 
 // =============================================

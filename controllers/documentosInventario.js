@@ -1056,6 +1056,20 @@ export async function eliminarDocumento(
       session
     );
 
+    if(documento.tipo==="ENTRADA"){
+  const automaticas=await Entrada.exists({
+    _id:{$in:documento.detalles.map(d=>d.entradaId).filter(Boolean)},
+    $or:[
+      {pedidoId:{$ne:null}},
+      {despachoPedidoId:{$ne:null}},
+      {articuloPedidoId:{$ne:null}}
+    ]
+  }).session(session);
+  if(automaticas){
+    throw fallo(409,"Este documento contiene entradas automáticas de pedidos y no puede eliminarse completamente.");
+  }
+}
+
   const rol = req.usuarioCaja?.rol;
 
   if (
@@ -1346,6 +1360,20 @@ async function cambiarArticulo(
     );
   }
 
+  if(documento.tipo==="ENTRADA"){
+  const automatica=await Entrada.exists({
+    _id:detalle.entradaId,
+    $or:[
+      {pedidoId:{$ne:null}},
+      {despachoPedidoId:{$ne:null}},
+      {articuloPedidoId:{$ne:null}}
+    ]
+  }).session(session);
+  if(automatica){
+    throw fallo(409,"Este artículo fue ingresado automáticamente desde Pedidos. No puede modificarlo ni eliminarlo desde Inventario.");
+  }
+}
+
   if (
     eliminar &&
     documento.detalles.length === 1
@@ -1612,9 +1640,12 @@ export async function agregarArticulo(req,session){
   if(documento.detalles.length>=200){
     throw fallo(400,"El documento alcanzó el máximo de 200 artículos.");
   }
-  if(documento.detalles.some(fila=>String(fila.productoId)===String(productoId))){
-    throw fallo(409,"Este producto ya está registrado. Utilice MODIFICAR para corregir su cantidad.");
-  }
+  if(documento.detalles.some(fila=>
+  String(fila.productoId)===String(productoId)&&
+  !fila.pedidoId&&!fila.despachoPedidoId&&!fila.articuloPedidoId
+)){
+  throw fallo(409,"Este producto ya está registrado manualmente. Utilice MODIFICAR para corregir su cantidad.");
+}
   const fecha=documento.fecha.toISOString().slice(0,10);
   await comprobarDiaHuevos(fecha,documento.sede,session);
   await comprobarArticulosDocumento(documento,session);
