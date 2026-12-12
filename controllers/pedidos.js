@@ -2899,9 +2899,16 @@ export async function recibirDespachoTiendita(
 
           );
 
-        const novedades = [];
-
-        const fechaRecepcion = new Date();
+        const novedades=[];
+        const fechaRecepcion=new Date();
+          await generarEntradasRecepcionPedido(
+          pedido,
+          envio,
+          articulosRecibidos,
+          responsable,
+          fechaRecepcion,
+          session
+          );
 
         // -------------------------------------
         // ACTUALIZAR CANTIDADES RECIBIDAS
