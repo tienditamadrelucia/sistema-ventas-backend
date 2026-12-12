@@ -42,6 +42,31 @@ import {
 const TIENDITA = "TIENDITA";
 const MONASTERIO = "MONASTERIO";
 
+function diaRealPedido(fecha){
+  return new Intl.DateTimeFormat("sv-SE",{timeZone:"America/Caracas",year:"numeric",month:"2-digit",day:"2-digit"}).format(fecha);
+}
+function fechaOperacionPedido(req,fecha,hora){
+  if(fecha===undefined&&hora===undefined)return new Date();
+  if(req.usuarioCaja?.rol!=="ADMINISTRADOR")throw fallo(403,"Solo la administradora puede indicar otra fecha y hora.");
+  const resultado=fechaHoraVenezuela(fecha,hora);
+  if(resultado>new Date())throw fallo(400,"No puede registrar una fecha futura.");
+  return resultado;
+}
+async function bloquearFechasPedido(alcances,session){
+  await tocarDias(alcances,session);
+  for(const {fecha,sede} of alcances){
+    await comprobarPeriodoTrasladado(fecha,sede,session);
+    await comprobarAbierta(fecha,sede,session);
+  }
+}
+async function actualizarFechasDespachos(pedido,session){
+  const filtro={pedidoId:pedido._id,estado:{$ne:"CANCELADO"}};
+  const ultimo=await EnvioPedido.findOne(filtro).sort({fechaEnvio:-1}).session(session).lean();
+  const recibido=await EnvioPedido.findOne({...filtro,fechaRecepcion:{$ne:null}}).sort({fechaRecepcion:-1}).session(session).lean();
+  pedido.fechaUltimoEnvioTiendita=ultimo?.fechaEnvio||null;
+  pedido.fechaUltimaRecepcionTiendita=recibido?.fechaRecepcion||null;
+}
+
 function filtroProductosPedido(sede) {
   return sede===TIENDITA
     ? {$or:[{sede:TIENDITA},{sede:{$exists:false}}]}
@@ -2163,7 +2188,11 @@ export async function despacharPedidoTiendita(
             pedido,
             datosArticulos
           );
-        const fechaEnvio = new Date();
+        const fechaEnvio=fechaOperacionPedido(req,datos.fechaEnvio,datos.horaEnvio);
+          if(fechaEnvio<pedido.fechaPedido)throw fallo(400,"El despacho no puede ser anterior al pedido.");
+          if(datos.fechaEnvio!==undefined){
+          await bloquearFechasPedido([{fecha:diaRealPedido(fechaEnvio),sede:MONASTERIO}],session);
+        }
 
         // -------------------------------------
         // NUMERACIÓN DE ENVÍOS DEL PEDIDO
@@ -2262,8 +2291,7 @@ export async function despacharPedidoTiendita(
         // ACTUALIZAR PEDIDO PRINCIPAL
         // -------------------------------------
 
-        pedido.fechaUltimoEnvioTiendita =
-          fechaEnvio;
+        await actualizarFechasDespachos(pedido,session);
 
         const estados =
           actualizarEstadoPedido(pedido);
@@ -2900,7 +2928,11 @@ export async function recibirDespachoTiendita(
           );
 
         const novedades=[];
-        const fechaRecepcion=new Date();
+        const fechaRecepcion=fechaOperacionPedido(req,datos.fechaRecepcion,datos.horaRecepcion);
+          if(fechaRecepcion<envio.fechaEnvio)throw fallo(400,"La recepción no puede ser anterior al despacho.");
+          if(datos.fechaRecepcion!==undefined){
+          await bloquearFechasPedido([{fecha:diaRealPedido(fechaRecepcion),sede:TIENDITA}],session);
+        }
           await generarEntradasRecepcionPedido(
           pedido,
           envio,
@@ -2995,8 +3027,7 @@ export async function recibirDespachoTiendita(
         // ACTUALIZAR PEDIDO PRINCIPAL
         // -------------------------------------
 
-        pedido.fechaUltimaRecepcionTiendita =
-          fechaRecepcion;
+        await actualizarFechasDespachos(pedido,session);
 
         const estados =
           actualizarEstadoPedido(pedido);
@@ -3731,4 +3762,195 @@ export async function conciliarDespachoPedido(req, res) {
   } catch (error) {
     return responderErrorPedido(res, error);
   }
+}
+
+// CORREGIR FECHAS DE DESPACHO Y RECEPCIÓN
+export async function corregirFechasDespacho(req,res){
+  try{
+    if(req.usuarioCaja?.rol!=="ADMINISTRADOR")throw fallo(403,"Esta acción corresponde a la administradora.");
+    const responsable=responsablePedido(req,TIENDITA);
+    const datos=req.body||{};
+    const motivo=textoPedido(datos.motivo,500,true);
+    const envioId=validarIdPedido(req.params.envioId);
+    const resultado=await transaccionPedido(async session=>{
+      const pedido=await obtenerPedidoInterno(req.params.id,session);
+      const envio=await EnvioPedido.findById(envioId).session(session);
+      if(!envio||String(envio.pedidoId)!==String(pedido._id))throw fallo(404,"Despacho no encontrado.");
+      if(pedido.estado==="CANCELADO"||envio.estado==="CANCELADO")throw fallo(409,"No puede corregir un despacho cancelado.");
+      if(!Number.isSafeInteger(datos.version)||datos.version!==envio.__v)throw fallo(409,"El despacho cambió. Actualice la consulta.");
+      const anteriorEnvio=envio.fechaEnvio;
+      const anteriorRecepcion=envio.fechaRecepcion;
+      const nuevaEnvio=datos.fechaEnvio===undefined&&datos.horaEnvio===undefined?anteriorEnvio:fechaOperacionPedido(req,datos.fechaEnvio,datos.horaEnvio);
+      if(!anteriorRecepcion&&(datos.fechaRecepcion!==undefined||datos.horaRecepcion!==undefined))throw fallo(409,"El despacho todavía no ha sido recibido.");
+      const nuevaRecepcion=datos.fechaRecepcion===undefined&&datos.horaRecepcion===undefined?anteriorRecepcion:fechaOperacionPedido(req,datos.fechaRecepcion,datos.horaRecepcion);
+      if(nuevaEnvio<pedido.fechaPedido||(nuevaRecepcion&&nuevaRecepcion<nuevaEnvio))throw fallo(400,"Revise la secuencia de fechas del pedido, despacho y recepción.");
+      if(nuevaRecepcion&&anteriorRecepcion&&nuevaRecepcion>anteriorRecepcion&&pedido.articulos.some(a=>a.cantidadEntregada>0))throw fallo(409,"No puede retrasar la recepción de un pedido con entregas al cliente.");
+      if(+nuevaEnvio===+anteriorEnvio&&+nuevaRecepcion===+anteriorRecepcion)throw fallo(400,"No hay cambios de fecha.");
+      const alcances=[
+        {fecha:diaRealPedido(anteriorEnvio),sede:MONASTERIO},
+        {fecha:diaRealPedido(nuevaEnvio),sede:MONASTERIO}
+      ];
+      if(anteriorRecepcion){
+        alcances.push(
+          {fecha:diaRealPedido(anteriorRecepcion),sede:TIENDITA},
+          {fecha:diaRealPedido(nuevaRecepcion),sede:TIENDITA}
+        );
+      }
+      await bloquearFechasPedido(alcances,session);
+      let traslado=null;
+      if(anteriorRecepcion&&diaRealPedido(anteriorRecepcion)!==diaRealPedido(nuevaRecepcion)){
+        traslado=await trasladarEntradasPedido(req,pedido,envio,anteriorRecepcion,nuevaRecepcion,motivo,session);
+      }
+      envio.fechaEnvio=nuevaEnvio;
+      envio.fechaRecepcion=nuevaRecepcion;
+      await envio.save({session});
+      await actualizarFechasDespachos(pedido,session);
+      registrarHistorialPedido(pedido,{
+        accion:"CORRECCION_FECHA_RECEPCION",
+        sede:TIENDITA,
+        responsable,
+        estadoAnterior:pedido.estado,
+        estadoNuevo:pedido.estado,
+        observaciones:motivo,
+        cambios:{
+          envioId:envio._id,
+          numeroEnvio:envio.numeroEnvio,
+          fechaEnvioAnterior:anteriorEnvio,
+          fechaEnvioNueva:nuevaEnvio,
+          fechaRecepcionAnterior:anteriorRecepcion,
+          fechaRecepcionNueva:nuevaRecepcion,
+          traslado
+        }
+      });
+      await pedido.save({session});
+      return {pedidoId:pedido._id,envioId:envio._id,traslado};
+    });
+    return res.json({
+      ok:true,
+      mensaje:"Fechas corregidas correctamente.",
+      ...resultado
+    });
+  }catch(error){
+    return responderErrorPedido(res,error);
+  }
+}
+// TRASLADAR ENTRADAS AUTOMÁTICAS A LA FECHA CORRECTA
+async function trasladarEntradasPedido(req,pedido,envio,anterior,nueva,motivo,session){
+  const fechaAnterior=new Date(`${diaRealPedido(anterior)}T00:00:00.000Z`);
+  const fechaNueva=new Date(`${diaRealPedido(nueva)}T00:00:00.000Z`);
+  const entradas=await Entrada.find({despachoPedidoId:envio._id}).session(session);
+  if(!entradas.length){
+    if(pedido.sedeOrigen===TIENDITA&&envio.articulos.some(a=>a.cantidadRecibida>0)){
+      throw fallo(409,"No se encontraron entradas automáticas. Revise el inventario antes de corregir.");
+    }
+    return null;
+  }
+  const ids=entradas.map(e=>e._id);
+  const claves=new Set(ids.map(String));
+  const documentos=await DocumentoInventario.find({"detalles.entradaId":{$in:ids}}).session(session);
+  if(documentos.length!==1)throw fallo(409,"Las entradas no pertenecen a un único documento de inventario.");
+  const origen=documentos[0];
+  const base={
+    tipo:"ENTRADA",
+    sede:TIENDITA,
+    motivo:"PRODUCCIÓN DEL MONASTERIO"
+  };
+  if(origen.tipo!==base.tipo||origen.sede!==base.sede||origen.motivo!==base.motivo||+origen.fecha!==+fechaAnterior){
+    throw fallo(409,"El documento de origen no coincide con la recepción.");
+  }
+  const destinos=await DocumentoInventario.find({...base,fecha:fechaNueva}).session(session);
+  if(destinos.length>1)throw fallo(409,"Hay varios documentos para la fecha de destino.");
+  let destino=destinos[0];
+  for(const doc of [origen,destino].filter(Boolean)){
+    if(doc.cierre==="S")throw fallo(423,"El documento pertenece a un período cerrado.");
+    if(doc.estado!=="PENDIENTE")throw fallo(409,`Reabra el documento ${doc.referencia} antes de corregir las fechas.`);
+  }
+  const filas=origen.detalles.filter(d=>claves.has(String(d.entradaId)));
+  if(filas.length!==entradas.length||new Set(filas.map(d=>String(d.entradaId))).size!==entradas.length){
+    throw fallo(409,"El detalle de inventario no coincide con las entradas.");
+  }
+  if((destino?.detalles.length||0)+filas.length>200)throw fallo(409,"El documento de destino superaría 200 artículos.");
+  const antesOrigen=origen.toObject();
+  const antesDestino=destino?.toObject()||null;
+  if(!destino){
+    const referencia=await siguienteReferenciaDocumento("ENTRADA",session);
+    const clave=`CORRECCION-${new mongoose.Types.ObjectId()}`;
+    destino=new DocumentoInventario({
+      ...base,
+      fecha:fechaNueva,
+      referencia,
+      registradoPor:req.usuarioCaja._id,
+      estado:"PENDIENTE",
+      detalles:[],
+      observaciones:"Entradas de producción del Monasterio.",
+      claveOperacion:clave,
+      firmaOperacion:clave
+    });
+  }
+  for(const entrada of entradas){
+    const fila=filas.find(d=>String(d.entradaId)===String(entrada._id));
+    const articulo=envio.articulos.find(a=>String(a.articuloPedidoId)===String(entrada.articuloPedidoId));
+    if(
+      !articulo||
+      String(entrada.pedidoId)!==String(pedido._id)||
+      String(fila.pedidoId)!==String(pedido._id)||
+      String(fila.despachoPedidoId)!==String(envio._id)||
+      String(fila.articuloPedidoId)!==String(entrada.articuloPedidoId)||
+      String(entrada.productoId)!==String(articulo.productoId)||
+      String(fila.productoId)!==String(entrada.productoId)||
+      fila.cantidad!==entrada.cantidad||
+      entrada.cantidad!==articulo.cantidadRecibida||
+      entrada.sede!==TIENDITA||
+      entrada.observacion!==base.motivo||
+      +entrada.fecha!==+fechaAnterior||
+      entrada.cierre==="S"
+    ){
+      throw fallo(409,"Una entrada no coincide con el despacho o está cerrada.");
+    }
+    const producto=await Producto.updateOne(
+      {_id:entrada.productoId,...filtroProductosPedido(TIENDITA)},
+      {$inc:{__v:1}},
+      {session}
+    );
+    if(producto.matchedCount!==1)throw fallo(409,"Un producto ya no pertenece a la Tiendita.");
+    entrada.fecha=fechaNueva;
+    await entrada.save({session});
+    destino.detalles.push(fila.toObject());
+  }
+  origen.detalles=origen.detalles.filter(d=>!claves.has(String(d.entradaId)));
+  await destino.save({session});
+  if(origen.detalles.length){
+    await origen.save({session});
+  }else{
+    const borrado=await DocumentoInventario.deleteOne({
+      _id:origen._id,
+      __v:origen.__v,
+      estado:"PENDIENTE",
+      cierre:{$ne:"S"}
+    },{session});
+    if(borrado.deletedCount!==1)throw fallo(409,"El documento de origen cambió.");
+  }
+  const auditoria=mongoose.connection.db.collection("auditoriaDocumentosInventario");
+  for(const [doc,antes,despues] of [
+    [origen,antesOrigen,origen.detalles.length?origen.toObject():null],
+    [destino,antesDestino,destino.toObject()]
+  ]){
+    await auditoria.insertOne({
+      documentoId:doc._id,
+      referencia:doc.referencia,
+      accion:"CORRECCION_FECHA_RECEPCION",
+      usuarioId:req.usuarioCaja._id,
+      fecha:new Date(),
+      motivo,
+      pedidoId:pedido._id,
+      despachoPedidoId:envio._id,
+      antes,
+      despues
+    },{session});
+  }
+  return {
+    origen:origen.referencia,
+    destino:destino.referencia,
+    entradas:ids.length
+  };
 }

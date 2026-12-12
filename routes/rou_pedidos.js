@@ -19,6 +19,7 @@ import {
   alertasPedidos,
   cancelarPedido,
   corregirPreparacionPedido,
+  corregirFechasDespacho,
   conciliarDespachoPedido
 } from "../controllers/pedidos.js";
 
@@ -70,6 +71,7 @@ router.post(
   recibirFotografiasPedido,
   recibirDespachoTiendita
 );
+router.patch("/:id/despachos/:envioId/corregir-fechas",corregirFechasDespacho);
 
 // CONCILIACIÓN DE DESPACHOS
 router.post(
