@@ -3954,3 +3954,478 @@ async function trasladarEntradasPedido(req,pedido,envio,anterior,nueva,motivo,se
     entradas:ids.length
   };
 }
+
+// REGULARIZACIÓN DE ENTRADAS DE PEDIDOS
+function comprobarAdministradoraPedidos(req){
+  if(req.usuarioCaja?.rol!=="ADMINISTRADOR"){
+    throw fallo(403,"Esta operación corresponde exclusivamente a la administradora.");
+  }
+  return responsablePedido(req,TIENDITA);
+}
+export async function listarRegularizacionPedidos(req,res){
+  try{
+    comprobarAdministradoraPedidos(req);
+    const filtro={
+      sedeOrigen:TIENDITA,
+      estado:{$ne:"CANCELADO"}
+    };
+    const buscar=textoPedido(req.query.buscar,200);
+    if(buscar){
+      const seguro=buscar.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+      filtro.$or=[{cliente:{$regex:seguro,$options:"i"}}];
+      const numero=buscar.replace(/^PED-/i,"").trim();
+      if(/^\d+$/.test(numero)){
+        filtro.$or.push({numero:Number(numero)});
+      }
+    }
+    const pedidos=await Pedido.find(filtro)
+      .select("numero cliente estado sedeOrigen")
+      .lean();
+    const mapaPedidos=new Map(pedidos.map(p=>[String(p._id),p]));
+    const filtroEnvios={
+      pedidoId:{$in:pedidos.map(p=>p._id)},
+      sedeDestino:TIENDITA,
+      estado:{$in:["RECIBIDO","RECIBIDO_CON_NOVEDADES"]},
+      fechaRecepcion:{$ne:null}
+    };
+    if(req.query.desde||req.query.hasta){
+      filtroEnvios.fechaRecepcion={$ne:null};
+      if(req.query.desde){
+        filtroEnvios.fechaRecepcion.$gte=fechaHoraVenezuela(req.query.desde,"00:00");
+      }
+      if(req.query.hasta){
+        filtroEnvios.fechaRecepcion.$lt=new Date(
+          +fechaHoraVenezuela(req.query.hasta,"00:00")+86400000
+        );
+      }
+    }
+    const envios=await EnvioPedido.find(filtroEnvios)
+      .select("-fotografiasEnvio -fotografiasRecepcion")
+      .sort({fechaRecepcion:-1})
+      .lean();
+    const entradas=await Entrada.find({
+      despachoPedidoId:{$in:envios.map(e=>e._id)}
+    }).lean();
+    const mapaEntradas=new Map(entradas.map(e=>[
+      `${e.despachoPedidoId}:${e.articuloPedidoId}`,e
+    ]));
+    const config=await configuracionHuevos();
+    const idsHuevos=config?[
+      config.productoMonasterioId,
+      config.productoTienditaId
+    ].map(String):[];
+    const idsProductos=[...new Set(envios.flatMap(e=>
+      e.articulos.map(a=>String(a.productoId))
+    ))];
+    const especiales=await Entrada.distinct("productoId",{
+      productoId:{$in:idsProductos},
+      $or:[
+        {loteId:{$ne:null}},
+        {produccionId:{$ne:null}},
+        {envioId:{$ne:null}}
+      ]
+    });
+    const controlados=new Set([...idsHuevos,...especiales.map(String)]);
+    const resultados=[];
+    for(const envio of envios){
+      const pedido=mapaPedidos.get(String(envio.pedidoId));
+      if(!pedido)continue;
+      const articulos=envio.articulos
+        .filter(a=>a.cantidadRecibida>0)
+        .map(a=>{
+          const entrada=mapaEntradas.get(
+            `${envio._id}:${a.articuloPedidoId}`
+          );
+          let estado="PENDIENTE_REVISION";
+          if(entrada){
+            estado=entrada.cantidad===a.cantidadRecibida&&
+              String(entrada.productoId)===String(a.productoId)&&
+              String(entrada.pedidoId)===String(pedido._id)&&
+              entrada.sede===TIENDITA&&
+              entrada.fecha?.toISOString().slice(0,10)===diaRealPedido(envio.fechaRecepcion)
+              ?"REGULARIZADO":"INCONSISTENCIA";
+          }else if(controlados.has(String(a.productoId))){
+            estado="CONTROL_ESPECIAL";
+          }
+          return {
+            articuloPedidoId:a.articuloPedidoId,
+            productoId:a.productoId,
+            codigo:a.codigo,
+            descripcion:a.descripcion,
+            cantidad:a.cantidadRecibida,
+            estado,
+            entradaId:entrada?._id||null
+          };
+        });
+      if(!articulos.length)continue;
+      resultados.push({
+        pedidoId:pedido._id,
+        numeroPedido:pedido.numero,
+        numeroFormateado:formatoNumeroPedido(pedido.numero),
+        cliente:pedido.cliente,
+        estadoPedido:pedido.estado,
+        envioId:envio._id,
+        numeroEnvio:envio.numeroEnvio,
+        version:envio.__v,
+        fechaRecepcion:diaRealPedido(envio.fechaRecepcion),
+        fechaRecepcionTexto:mostrarFechaPedido(envio.fechaRecepcion),
+        articulos
+      });
+    }
+    return res.json({ok:true,resultados});
+  }catch(error){
+    return responderErrorPedido(res,error);
+  }
+}
+
+// BUSCAR ENTRADAS MANUALES PARA VINCULAR
+export async function buscarEntradasRegularizacion(req,res){
+  try{
+    comprobarAdministradoraPedidos(req);
+    const envioId=validarIdPedido(req.params.envioId);
+    const articuloId=validarIdPedido(req.params.articuloId);
+    const pedido=await obtenerPedidoInterno(req.params.id);
+    comprobarOrigenPedido(pedido,TIENDITA);
+    const envio=await EnvioPedido.findOne({
+      _id:envioId,
+      pedidoId:pedido._id,
+      sedeDestino:TIENDITA,
+      estado:{$in:["RECIBIDO","RECIBIDO_CON_NOVEDADES"]}
+    }).lean();
+    if(!envio||!envio.fechaRecepcion){
+      throw fallo(404,"No se encontró la recepción.");
+    }
+    const articulo=envio.articulos.find(a=>
+      String(a.articuloPedidoId)===String(articuloId)
+    );
+    if(!articulo||articulo.cantidadRecibida<=0){
+      throw fallo(404,"No se encontró el artículo recibido.");
+    }
+    const fecha=new Date(`${diaRealPedido(envio.fechaRecepcion)}T00:00:00.000Z`);
+    const entradas=await Entrada.find({
+      productoId:articulo.productoId,
+      sede:TIENDITA,
+      fecha,
+      observacion:"PRODUCCIÓN DEL MONASTERIO",
+      pedidoId:null,
+      despachoPedidoId:null,
+      articuloPedidoId:null,
+      gastoId:null,
+      loteId:null,
+      produccionId:null,
+      envioId:null,
+      movimientoHuevosId:null,
+      cierre:{$ne:"S"}
+    }).lean();
+    const documentos=await DocumentoInventario.find({
+      tipo:"ENTRADA",
+      sede:TIENDITA,
+      fecha,
+      motivo:"PRODUCCIÓN DEL MONASTERIO",
+      "detalles.entradaId":{$in:entradas.map(e=>e._id)}
+    }).lean();
+    const resultados=entradas.map(e=>{
+      const asociados=documentos.filter(d=>
+        d.detalles.some(a=>String(a.entradaId)===String(e._id))
+      );
+      const documento=asociados.length===1?asociados[0]:null;
+      return {
+        entradaId:e._id,
+        codigo:e.codigo,
+        cantidad:e.cantidad,
+        fecha:diaRealPedido(envio.fechaRecepcion),
+        documentoId:documento?._id||null,
+        referencia:documento?.referencia||"",
+        estadoDocumento:documento?.estado||"SIN_DOCUMENTO",
+        compatible:e.cantidad===articulo.cantidadRecibida&&
+          !!documento&&documento.estado==="PENDIENTE"&&
+          documento.cierre!=="S"
+      };
+    });
+    return res.json({ok:true,entradas:resultados});
+  }catch(error){
+    return responderErrorPedido(res,error);
+  }
+}
+
+// REGULARIZAR ENTRADAS DE PEDIDOS ANTERIORES
+export async function regularizarEntradasPedido(req,res){
+  try{
+    const responsable=comprobarAdministradoraPedidos(req);
+    const datos=req.body||{};
+    const motivo=textoPedido(datos.motivo,500,true);
+    const envioId=validarIdPedido(req.params.envioId);
+    if(datos.confirmado!==true){
+      throw fallo(400,"Debe confirmar que revisó las entradas existentes.");
+    }
+    if(!Array.isArray(datos.articulos)||!datos.articulos.length||datos.articulos.length>100){
+      throw fallo(400,"Seleccione los artículos que desea regularizar.");
+    }
+    const resultado=await transaccionPedido(async session=>{
+      const pedido=await obtenerPedidoInterno(req.params.id,session);
+      comprobarOrigenPedido(pedido,TIENDITA);
+      if(pedido.estado==="CANCELADO"){
+        throw fallo(409,"No puede regularizar un pedido cancelado.");
+      }
+      const envio=await EnvioPedido.findOne({
+        _id:envioId,
+        pedidoId:pedido._id,
+        sedeDestino:TIENDITA,
+        estado:{$in:["RECIBIDO","RECIBIDO_CON_NOVEDADES"]}
+      }).session(session);
+      if(!envio||!envio.fechaRecepcion){
+        throw fallo(404,"No se encontró la recepción del pedido.");
+      }
+      if(!Number.isSafeInteger(datos.version)||datos.version!==envio.__v){
+        throw fallo(409,"El despacho fue actualizado. Consulte nuevamente.");
+      }
+      const dia=diaRealPedido(envio.fechaRecepcion);
+      const fecha=new Date(`${dia}T00:00:00.000Z`);
+      const motivoEntrada="PRODUCCIÓN DEL MONASTERIO";
+      await bloquearFechasPedido([{fecha:dia,sede:TIENDITA}],session);
+      const documentos=await DocumentoInventario.find({
+        tipo:"ENTRADA",
+        sede:TIENDITA,
+        fecha,
+        motivo:motivoEntrada
+      }).session(session);
+      if(documentos.length>1){
+        throw fallo(409,"Existen varios documentos de producción para esta fecha. Revise el inventario.");
+      }
+      let documento=documentos[0]||null;
+      if(documento){
+        if(documento.cierre==="S"){
+          throw fallo(423,"La entrada pertenece a un período cerrado.");
+        }
+        if(documento.estado!=="PENDIENTE"){
+          throw fallo(409,`Debe reabrir la entrada ${documento.referencia} antes de regularizar.`);
+        }
+      }
+      const antes=documento?.toObject()||null;
+      const config=await configuracionHuevos(session);
+      const idsHuevos=config?[
+        config.productoMonasterioId,
+        config.productoTienditaId
+      ].map(String):[];
+      const identificadores=new Set();
+      const cambios=[];
+      const generar=[];
+      for(const dato of datos.articulos){
+        if(!dato||typeof dato!=="object"||Array.isArray(dato)){
+          throw fallo(400,"Artículo inválido.");
+        }
+        const articuloId=validarIdPedido(dato.articuloPedidoId);
+        if(identificadores.has(String(articuloId))){
+          throw fallo(400,"No puede repetir artículos.");
+        }
+        identificadores.add(String(articuloId));
+        const articulo=envio.articulos.find(a=>
+          String(a.articuloPedidoId)===String(articuloId)
+        );
+        if(!articulo||articulo.cantidadRecibida<=0){
+          throw fallo(409,"El artículo no tiene cantidades recibidas.");
+        }
+        const articuloPedido=buscarArticuloPedido(pedido,articuloId);
+        if(String(articuloPedido.productoId)!==String(articulo.productoId)){
+          throw fallo(409,"El producto del pedido no coincide con el despacho.");
+        }
+        const producto=await Producto.findOne({
+          _id:articulo.productoId,
+          ...filtroProductosPedido(TIENDITA)
+        }).session(session);
+        if(!producto){
+          throw fallo(409,`El producto ${articulo.codigo} no existe en la Tiendita.`);
+        }
+        const especial=await Entrada.exists({
+          productoId:producto._id,
+          $or:[
+            {loteId:{$ne:null}},
+            {produccionId:{$ne:null}},
+            {envioId:{$ne:null}}
+          ]
+        }).session(session);
+        if(especial||idsHuevos.includes(String(producto._id))){
+          throw fallo(409,`${producto.descripcion} requiere su control especial de inventario.`);
+        }
+        const existente=await Entrada.exists({
+          despachoPedidoId:envio._id,
+          articuloPedidoId:articuloId
+        }).session(session);
+        if(existente){
+          throw fallo(409,`${producto.descripcion} ya tiene una entrada vinculada.`);
+        }
+        const vinculacion={
+          pedidoId:pedido._id,
+          despachoPedidoId:envio._id,
+          articuloPedidoId:articuloPedido._id,
+          numeroPedido:pedido.numero,
+          numeroDespachoPedido:envio.numeroEnvio
+        };
+        if(dato.accion==="GENERAR"){
+          generar.push({
+            articuloPedidoId:articuloPedido._id,
+            cantidadRecibida:articulo.cantidadRecibida
+          });
+          cambios.push({
+            accion:"GENERAR",
+            ...vinculacion,
+            codigo:producto.codigo,
+            descripcion:producto.descripcion,
+            cantidad:articulo.cantidadRecibida
+          });
+        }else if(dato.accion==="VINCULAR"){
+          const entradaId=validarIdPedido(dato.entradaId);
+          if(!documento){
+            throw fallo(409,"No existe un documento de inventario para vincular.");
+          }
+          const entrada=await Entrada.findOne({
+            _id:entradaId,
+            productoId:producto._id,
+            codigo:producto.codigo,
+            sede:TIENDITA,
+            fecha,
+            observacion:motivoEntrada,
+            cantidad:articulo.cantidadRecibida,
+            pedidoId:null,
+            despachoPedidoId:null,
+            articuloPedidoId:null,
+            gastoId:null,
+            loteId:null,
+            produccionId:null,
+            envioId:null,
+            movimientoHuevosId:null,
+            grupoGallinasId:null,
+            conciliacionHuevosId:null,
+            huevosUnidades:{$exists:false},
+            cierre:{$ne:"S"}
+          }).session(session);
+          if(!entrada){
+            throw fallo(409,"La entrada seleccionada no es compatible o ya fue vinculada.");
+          }
+          const asociados=await DocumentoInventario.find({
+            "detalles.entradaId":entrada._id
+          }).session(session).lean();
+          if(asociados.length!==1||String(asociados[0]._id)!==String(documento._id)){
+            throw fallo(409,"La entrada no pertenece exclusivamente al documento seleccionado.");
+          }
+          const filas=documento.detalles.filter(d=>
+            String(d.entradaId)===String(entrada._id)
+          );
+          const fila=filas[0];
+          if(filas.length!==1||!fila||
+            fila.pedidoId||fila.despachoPedidoId||fila.articuloPedidoId||
+            String(fila.productoId)!==String(producto._id)||
+            fila.codigo!==entrada.codigo||
+            fila.cantidad!==entrada.cantidad||
+            fila.categoria!==entrada.categoria){
+            throw fallo(409,"El detalle del documento no coincide con la entrada.");
+          }
+          await Producto.updateOne(
+            {_id:producto._id},
+            {$inc:{__v:1}},
+            {session}
+          );
+          entrada.set({
+            ...vinculacion,
+            responsableRecepcion:envio.responsableRecepcion||responsable
+          });
+          await entrada.save({session});
+          fila.set(vinculacion);
+          cambios.push({
+            accion:"VINCULAR",
+            ...vinculacion,
+            entradaId:entrada._id,
+            codigo:producto.codigo,
+            descripcion:producto.descripcion,
+            cantidad:entrada.cantidad
+          });
+        }else{
+          throw fallo(400,"Seleccione GENERAR o VINCULAR.");
+        }
+      }
+      // GUARDAR LAS VINCULACIONES SIN ALTERAR EXISTENCIAS
+      if(documento&&documento.isModified()){
+        await documento.save({session});
+      }
+      // GENERAR ÚNICAMENTE LAS ENTRADAS FALTANTES
+      if(generar.length){
+        await generarEntradasRecepcionPedido(
+          pedido,
+          envio,
+          generar,
+          envio.responsableRecepcion||responsable,
+          envio.fechaRecepcion,
+          session
+        );
+      }
+      documento=await DocumentoInventario.findOne({
+        tipo:"ENTRADA",
+        sede:TIENDITA,
+        fecha,
+        motivo:motivoEntrada
+      }).session(session);
+      // COMPROBAR QUE TODOS LOS ARTÍCULOS QUEDARON VINCULADOS
+      for(const cambio of cambios){
+        const entrada=await Entrada.findOne({
+          despachoPedidoId:envio._id,
+          articuloPedidoId:cambio.articuloPedidoId
+        }).session(session);
+        if(!entrada||entrada.cantidad!==cambio.cantidad||
+          !documento?.detalles.some(d=>
+            String(d.entradaId)===String(entrada._id)
+          )){
+          throw fallo(409,"No se completó la regularización de todos los artículos.");
+        }
+        cambio.entradaId=entrada._id;
+      }
+      // REGISTRAR HISTORIAL DEL PEDIDO
+      registrarHistorialPedido(pedido,{
+        accion:"REGULARIZACION_ENTRADAS",
+        sede:TIENDITA,
+        responsable,
+        estadoAnterior:pedido.estado,
+        estadoNuevo:pedido.estado,
+        observaciones:motivo,
+        cambios:{
+          envioId:envio._id,
+          numeroEnvio:envio.numeroEnvio,
+          fechaRecepcion:envio.fechaRecepcion,
+          documentoId:documento._id,
+          referencia:documento.referencia,
+          articulos:cambios
+        }
+      });
+      await pedido.save({session});
+      // AUDITORÍA DE INVENTARIO
+      await mongoose.connection.db
+        .collection("auditoriaDocumentosInventario")
+        .insertOne({
+          documentoId:documento._id,
+          referencia:documento.referencia,
+          accion:"REGULARIZACION_ENTRADAS_PEDIDO",
+          usuarioId:responsable.usuarioId,
+          fecha:new Date(),
+          motivo,
+          pedidoId:pedido._id,
+          despachoPedidoId:envio._id,
+          antes,
+          despues:documento.toObject(),
+          cambios
+        },{session});
+      return {
+        referencia:documento.referencia,
+        fecha:dia,
+        generadas:cambios.filter(c=>c.accion==="GENERAR").length,
+        vinculadas:cambios.filter(c=>c.accion==="VINCULAR").length,
+        cambios
+      };
+    });
+    return res.json({
+      ok:true,
+      mensaje:"Entradas regularizadas correctamente.",
+      ...resultado
+    });
+  }catch(error){
+    return responderErrorPedido(res,error);
+  }
+}
