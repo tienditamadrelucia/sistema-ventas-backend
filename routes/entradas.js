@@ -8,6 +8,21 @@ import {
 
 const router = express.Router();
 
+// LA PRODUCCIÓN DE LA TIENDITA SE REGISTRA DESDE DOCUMENTOS DE INVENTARIO
+function esProduccionTiendita(sede,observacion){
+  return sede!=="MONASTERIO"&&typeof observacion==="string"&&
+    observacion.trim().toUpperCase()==="PRODUCCIÓN DEL MONASTERIO";
+}
+function impedirEntradaDirecta(res){
+  const mensaje="Las entradas de producción del Monasterio en la Tiendita se registran y corrigen desde Inventario → Entradas y Salidas. Consulte el documento del día o solicite revisión administrativa si es una entrada antigua sin documento.";
+  return res.status(409).json({
+    ok:false,
+    codigo:"ENTRADA_REQUIERE_DOCUMENTO",
+    error:mensaje,
+    mensaje
+  });
+}
+
 const filtroPorSede = (sede) => {
   if (sede === "MONASTERIO") {
     return { sede: "MONASTERIO" };
@@ -77,7 +92,10 @@ router.post("/", protegerMovimientoHuevos, async (req, res) => {
   sede
 } = req.body;
 
-const sedeFinal = sede === "MONASTERIO" ? "MONASTERIO" : "TIENDITA";
+const sedeFinal=sede==="MONASTERIO"?"MONASTERIO":"TIENDITA";
+if(esProduccionTiendita(sedeFinal,observacion)){
+  return impedirEntradaDirecta(res);
+}
 
     const producto = await Producto.findById(productoId);
     if (!producto) {
@@ -219,7 +237,11 @@ router.put("/:id", protegerDocumentoInventario, protegerMovimientoHuevos, async 
   sede
 } = req.body;
 
-const sedeFinal = sede === "MONASTERIO" ? "MONASTERIO" : "TIENDITA";
+const sedeFinal=sede==="MONASTERIO"?"MONASTERIO":"TIENDITA";
+if(esProduccionTiendita(entradaActual.sede,entradaActual.observacion)||
+  esProduccionTiendita(sedeFinal,observacion)){
+  return impedirEntradaDirecta(res);
+}
 
     const producto = await Producto.findById(productoId);
     if (!producto) {
@@ -281,13 +303,16 @@ const sedeFinal = sede === "MONASTERIO" ? "MONASTERIO" : "TIENDITA";
     // ⭐ Actualizar entrada
     const entrada = await Entrada.findOneAndUpdate(
   {
-    _id: req.params.id,
-    cierre: { $ne: "S" },
-    gastoId: null,
-    loteId: null,
-    produccionId: null,
-    observacion: { $ne: "COMPRAS" }
-  },
+  _id:req.params.id,
+  cierre:{$ne:"S"},
+  gastoId:null,
+  loteId:null,
+  produccionId:null,
+  observacion:{$ne:"COMPRAS"},
+  pedidoId:null,
+  despachoPedidoId:null,
+  articuloPedidoId:null
+},
       {
         fecha: new Date(fecha),
         categoria,
@@ -365,13 +390,19 @@ router.delete("/:id", protegerDocumentoInventario, protegerMovimientoHuevos, asy
       });
     }
 
-    const eliminado = await Entrada.findOneAndDelete({
-  _id: entrada._id,
-  cierre: { $ne: "S" },
-  gastoId: null,
-  loteId: null,
-  produccionId: null,
-  observacion: { $ne: "COMPRAS" }
+    if(esProduccionTiendita(entrada.sede,entrada.observacion)){
+  return impedirEntradaDirecta(res);
+}
+const eliminado=await Entrada.findOneAndDelete({
+  _id:entrada._id,
+  cierre:{$ne:"S"},
+  gastoId:null,
+  loteId:null,
+  produccionId:null,
+  observacion:{$ne:"COMPRAS"},
+  pedidoId:null,
+  despachoPedidoId:null,
+  articuloPedidoId:null
 });
 
     if (!eliminado) {

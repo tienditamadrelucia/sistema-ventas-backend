@@ -8,7 +8,12 @@ import {
   fallo,
   comprobarAcceso
 } from "../utils/controlCaja.js";
-
+import {createHash} from "node:crypto";
+import {
+  buscarDuplicidadEntradaPedido,
+  advertirDuplicidadEntradaPedido,
+  autorizarDuplicidadEntradaPedido
+} from "../utils/duplicidadEntradasPedidos.js";
 import {
   siguienteNumeroPedido,
   formatoNumeroPedido
@@ -101,54 +106,37 @@ const ESTADOS_FINALIZADOS = [
 // RESPUESTA DE ERRORES
 // =============================================
 
-function responderErrorPedido(res, error) {
-
-  let estado = error.estado || 500;
-
-  let mensaje = error.estado
-    ? error.message
-    : "No se pudo completar la operación del pedido.";
-
-  if (error.name === "ValidationError") {
-
-    estado = 400;
-    mensaje = error.message;
-
+function responderErrorPedido(res,error){
+  let estado=error.estado||500;
+  let mensaje=error.estado?error.message:"No se pudo completar la operación del pedido.";
+  if(error.name==="ValidationError"){
+    estado=400;
+    mensaje=error.message;
   }
-
-  if (error.name === "VersionError") {
-
-    estado = 409;
-
-    mensaje =
-      "Otra usuaria modificó este pedido. " +
-      "Actualice la información e intente nuevamente.";
-
+  if(error.name==="VersionError"){
+    estado=409;
+    mensaje="Otra usuaria modificó este pedido. Actualice la información e intente nuevamente.";
   }
-
-  if (error.code === 11000) {
-
-    estado = 409;
-
-    mensaje =
-      "Se produjo un conflicto de numeración. " +
-      "Intente nuevamente.";
-
+  if(error.code===11000){
+    estado=409;
+    mensaje="Se produjo un conflicto de numeración. Intente nuevamente.";
   }
-
-  if (estado === 500) {
-    console.error("Error en pedidos:", error);
+  if(estado===500){
+    console.error("Error en pedidos:",error);
   }
-
   return res.status(estado).json({
-
-    ok: false,
+    ok:false,
     mensaje,
-    msg: mensaje,
-    error: mensaje
-
+    msg:mensaje,
+    error:mensaje,
+    ...(estado===409&&error.codigo==="POSIBLE_DUPLICIDAD_PEDIDO"?{
+      codigo:error.codigo,
+      coincidencias:error.coincidencias||[],
+      revisionDuplicidad:error.revisionDuplicidad,
+      requiereAutorizacion:true,
+      esAdministrador:res.req?.usuarioCaja?.rol==="ADMINISTRADOR"
+    }:{})
   });
-
 }
 
 // =============================================
@@ -2628,14 +2616,131 @@ function comprobarRecepcionTiendita(
 
 }
 
-async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,responsable,fechaRecepcion,session){
+// AUTORIZACIÓN DE POSIBLES DUPLICIDADES EN RECEPCIÓN
+function leerAutorizacionDuplicidad(valor){
+  if(valor===undefined)return null;
+  let datos=valor;
+  if(typeof valor==="string"){
+    try{datos=JSON.parse(valor);}
+    catch{throw fallo(400,"No se pudo interpretar la autorización de duplicidad.");}
+  }
+  if(!datos||typeof datos!=="object"||Array.isArray(datos)){
+    throw fallo(400,"Autorización de duplicidad inválida.");
+  }
+  return datos;
+}
+function resolverDuplicidadesRecepcion(pedido,envio,dia,coincidencias,opciones){
+  const decisiones=new Map();
+  const autorizacion=opciones.autorizacion;
+  if(!coincidencias.length){
+    if(autorizacion&&!opciones.regularizacion){
+      throw fallo(409,"Las entradas cambiaron desde la revisión. Consulte y confirme nuevamente sin la autorización anterior.");
+    }
+    return {decisiones,autorizada:null};
+  }
+  const revision=createHash("sha256").update(JSON.stringify({
+    pedidoId:String(pedido._id),
+    envioId:String(envio._id),
+    version:envio.__v,
+    dia,
+    coincidencias:[...coincidencias].sort((a,b)=>
+      a.articuloPedidoId.localeCompare(b.articuloPedidoId)||a.entradaId.localeCompare(b.entradaId)
+    )
+  })).digest("hex");
+  const advertir=()=>{
+    try{advertirDuplicidadEntradaPedido(coincidencias);}
+    catch(error){error.revisionDuplicidad=revision;throw error;}
+  };
+  if(!autorizacion)advertir();
+  const autorizada=autorizarDuplicidadEntradaPedido(opciones.req,autorizacion);
+  const articulos=new Set(coincidencias.map(c=>c.articuloPedidoId));
+  // REGULARIZACIÓN HISTÓRICA
+  if(opciones.regularizacion){
+    for(const id of articulos)decisiones.set(id,{accion:"GENERAR"});
+    return {decisiones,autorizada};
+  }
+  // COMPROBAR QUE LAS COINCIDENCIAS NO HAYAN CAMBIADO
+  if(autorizacion.revision!==revision)advertir();
+  if(!Array.isArray(autorizacion.articulos)||autorizacion.articulos.length!==articulos.size){
+    throw fallo(400,"Seleccione una decisión para cada artículo con posible duplicidad.");
+  }
+  const vinculadas=new Set();
+  for(const dato of autorizacion.articulos){
+    const id=dato?.articuloPedidoId;
+    if(!articulos.has(id)||decisiones.has(id)||!["VINCULAR","GENERAR"].includes(dato?.accion)){
+      throw fallo(400,"La decisión de duplicidad no corresponde a los artículos revisados.");
+    }
+    if(dato.accion==="VINCULAR"){
+      const entradaId=dato.entradaId;
+      if(vinculadas.has(entradaId)||!coincidencias.some(c=>
+        c.articuloPedidoId===id&&c.entradaId===entradaId&&c.candidataVinculacion
+      )){
+        throw fallo(409,"La entrada seleccionada no es compatible o ya fue elegida para otro artículo.");
+      }
+      vinculadas.add(entradaId);
+      decisiones.set(id,{accion:"VINCULAR",entradaId});
+    }else{
+      decisiones.set(id,{accion:"GENERAR"});
+    }
+  }
+  return {decisiones,autorizada};
+}
+// VINCULAR SIN GENERAR UN NUEVO MOVIMIENTO NI AUMENTAR EXISTENCIAS
+async function vincularEntradaRecepcion(documento,entradaId,producto,recibido,vinculacion,responsable,fecha,motivo,session){
+  if(!documento||documento.estado!=="PENDIENTE"||documento.cierre==="S"){
+    throw fallo(409,"Reabra el documento de inventario antes de vincular la entrada.");
+  }
+  const entrada=await Entrada.findOne({
+    _id:entradaId,
+    productoId:producto._id,
+    codigo:producto.codigo,
+    sede:TIENDITA,
+    fecha,
+    observacion:motivo,
+    cantidad:recibido.cantidadRecibida,
+    pedidoId:null,
+    despachoPedidoId:null,
+    articuloPedidoId:null,
+    numeroPedido:null,
+    numeroDespachoPedido:null,
+    responsableRecepcion:null,
+    gastoId:null,
+    loteId:null,
+    produccionId:null,
+    envioId:null,
+    movimientoHuevosId:null,
+    grupoGallinasId:null,
+    conciliacionHuevosId:null,
+    huevosUnidades:{$exists:false},
+    cierre:{$ne:"S"}
+  }).session(session);
+  if(!entrada){
+    throw fallo(409,"La entrada ya no es compatible o fue vinculada a otro despacho.");
+  }
+  const asociados=await DocumentoInventario.find({
+    "detalles.entradaId":entrada._id
+  }).select("_id").session(session).lean();
+  const filas=documento.detalles.filter(d=>String(d.entradaId)===String(entrada._id));
+  const fila=filas[0];
+  if(asociados.length!==1||String(asociados[0]._id)!==String(documento._id)||
+    filas.length!==1||!fila||fila.pedidoId||fila.despachoPedidoId||fila.articuloPedidoId||
+    fila.numeroPedido!=null||fila.numeroDespachoPedido!=null||
+    String(fila.productoId)!==String(producto._id)||fila.codigo!==entrada.codigo||
+    fila.cantidad!==entrada.cantidad||fila.categoria!==(entrada.categoria||"")){
+    throw fallo(409,"El detalle del documento no coincide con la entrada seleccionada.");
+  }
+  const antes=entrada.toObject();
+  entrada.set({...vinculacion,responsableRecepcion:responsable});
+  await entrada.save({session});
+  fila.set(vinculacion);
+  return {entradaId:entrada._id,antes,despues:entrada.toObject()};
+}
+// GENERAR ENTRADAS DE RECEPCIÓN DE PEDIDOS
+async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,responsable,fechaRecepcion,session,opciones={}){
   if(pedido.sedeOrigen!==TIENDITA)return;
   const recibidos=articulosRecibidos.filter(a=>a.cantidadRecibida>0);
   if(!recibidos.length)return;
-  const dia=new Intl.DateTimeFormat("sv-SE",{
-    timeZone:"America/Caracas",
-    year:"numeric",month:"2-digit",day:"2-digit"
-  }).format(fechaRecepcion);
+  const dia=diaRealPedido(fechaRecepcion);
   const fecha=new Date(`${dia}T00:00:00.000Z`);
   const motivo="PRODUCCIÓN DEL MONASTERIO";
   await tocarDias([{fecha:dia,sede:TIENDITA}],session);
@@ -2676,12 +2781,25 @@ async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,re
     movimientos.push({producto,articulo,recibido});
   }
   if(!movimientos.length)return;
-  let documento=await DocumentoInventario.findOne({
-    tipo:"ENTRADA",
-    sede:TIENDITA,
-    fecha,
-    motivo
+  // COORDINAR OPERACIONES SOBRE LOS MISMOS PRODUCTOS
+  const idsProductos=[...new Set(movimientos.map(m=>String(m.producto._id)))].sort();
+  for(const productoId of idsProductos){
+    const bloqueo=await Producto.updateOne(
+      {_id:productoId,...filtroProductosPedido(TIENDITA)},
+      {$inc:{__v:1}},
+      {session}
+    );
+    if(bloqueo.matchedCount!==1){
+      throw fallo(409,"Un producto ya no pertenece a la Tiendita.");
+    }
+  }
+  const documentos=await DocumentoInventario.find({
+    tipo:"ENTRADA",sede:TIENDITA,fecha,motivo
   }).session(session);
+  if(documentos.length>1){
+    throw fallo(409,"Existen varios documentos de producción para esta fecha. Revise el inventario.");
+  }
+  let documento=documentos[0]||null;
   if(documento){
     if(documento.cierre==="S"){
       throw fallo(423,"La entrada de producción del día pertenece a un período cerrado.");
@@ -2689,13 +2807,54 @@ async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,re
     if(documento.estado==="VERIFICADO"){
       throw fallo(409,"La entrada de producción del día está verificada. Solicite a la administradora que la reabra antes de recibir el pedido.");
     }
-    if(documento.detalles.length+movimientos.length>200){
-      throw fallo(409,"La entrada del día superaría el máximo de 200 artículos.");
+  }
+  // VERIFICAR POSIBLES ENTRADAS DUPLICADAS
+  const coincidencias=[];
+  for(const {producto,articulo,recibido} of movimientos){
+    const posibles=await buscarDuplicidadEntradaPedido({
+      sede:TIENDITA,
+      fecha,
+      productoId:producto._id,
+      cantidad:recibido.cantidadRecibida,
+      motivo,
+      origen:"PEDIDO",
+      session
+    });
+    for(const posible of posibles){
+      const filas=documento?.detalles.filter(d=>String(d.entradaId)===posible.entradaId)||[];
+      const fila=filas[0];
+      coincidencias.push({
+        ...posible,
+        articuloPedidoId:String(articulo._id),
+        descripcion:producto.descripcion,
+        numeroPedidoRecepcion:pedido.numero,
+        numeroDespachoRecepcion:envio.numeroEnvio,
+        candidataVinculacion:Boolean(
+          posible.candidataVinculacion&&
+          posible.documentoId===String(documento?._id)&&
+          +new Date(posible.fecha)===+fecha&&
+          posible.cantidadRegistrada===recibido.cantidadRecibida&&
+          posible.codigo===producto.codigo&&
+          filas.length===1&&fila&&!fila.pedidoId&&!fila.despachoPedidoId&&!fila.articuloPedidoId&&
+          fila.numeroPedido==null&&fila.numeroDespachoPedido==null&&
+          String(fila.productoId)===String(producto._id)&&
+          fila.codigo===producto.codigo&&
+          fila.cantidad===recibido.cantidadRecibida
+        )
+      });
     }
-  }else{
-    if(movimientos.length>200){
-      throw fallo(409,"El despacho supera el máximo de artículos permitido.");
-    }
+  }
+  const {decisiones,autorizada}=resolverDuplicidadesRecepcion(
+    pedido,envio,dia,coincidencias,opciones
+  );
+  const nuevas=movimientos.filter(m=>
+    decisiones.get(String(m.articulo._id))?.accion!=="VINCULAR"
+  ).length;
+  if((documento?.detalles.length||0)+nuevas>200){
+    throw fallo(409,"La entrada del día superaría el máximo de 200 artículos.");
+  }
+  const antes=documento?.toObject()||null;
+  if(!documento){
     const referencia=await siguienteReferenciaDocumento("ENTRADA",session);
     documento=new DocumentoInventario({
       tipo:"ENTRADA",
@@ -2711,12 +2870,8 @@ async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,re
       firmaOperacion:`RECEPCION-PEDIDOS-${envio._id}`
     });
   }
+  const cambios=[];
   for(const {producto,articulo,recibido} of movimientos){
-    await Producto.updateOne(
-      {_id:producto._id},
-      {$inc:{__v:1}},
-      {session}
-    );
     const vinculacion={
       pedidoId:pedido._id,
       despachoPedidoId:envio._id,
@@ -2724,6 +2879,21 @@ async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,re
       numeroPedido:pedido.numero,
       numeroDespachoPedido:envio.numeroEnvio
     };
+    const decision=decisiones.get(String(articulo._id));
+    // VINCULAR UNA ENTRADA EXISTENTE SIN AUMENTAR EL INVENTARIO
+    if(decision?.accion==="VINCULAR"){
+      const cambio=await vincularEntradaRecepcion(
+        documento,decision.entradaId,producto,recibido,vinculacion,responsable,fecha,motivo,session
+      );
+      cambios.push({
+        accion:"VINCULAR",
+        ...vinculacion,
+        cantidad:recibido.cantidadRecibida,
+        ...cambio
+      });
+      continue;
+    }
+    // GENERAR UNA NUEVA ENTRADA
     const precioVenta=Number(producto.venta||0);
     const entrada=new Entrada({
       fecha,
@@ -2750,8 +2920,31 @@ async function generarEntradasRecepcionPedido(pedido,envio,articulosRecibidos,re
       entradaId:entrada._id,
       ...vinculacion
     });
+    cambios.push({
+      accion:"GENERAR",
+      ...vinculacion,
+      entradaId:entrada._id,
+      cantidad:entrada.cantidad
+    });
   }
   await documento.save({session});
+  // AUDITORÍA DE AUTORIZACIONES ADMINISTRATIVAS
+  if(autorizada){
+    await mongoose.connection.db.collection("auditoriaDocumentosInventario").insertOne({
+      documentoId:documento._id,
+      referencia:documento.referencia,
+      accion:"AUTORIZACION_DUPLICIDAD_PEDIDO",
+      usuarioId:autorizada.usuarioId,
+      fecha:autorizada.fecha,
+      motivo:autorizada.motivo,
+      pedidoId:pedido._id,
+      despachoPedidoId:envio._id,
+      coincidencias,
+      cambios,
+      antes,
+      despues:documento.toObject()
+    },{session});
+  }
 }
 
 // =============================================
@@ -2774,7 +2967,11 @@ export async function recibirDespachoTiendita(
       TIENDITA
     );
 
-    const datos = req.body || {};
+    const datos=req.body||{};
+    const autorizacionDuplicidad=leerAutorizacionDuplicidad(datos.autorizacionDuplicidad);
+      if(autorizacionDuplicidad&&req.usuarioCaja?.rol!=="ADMINISTRADOR"){
+        throw fallo(403,"Solamente la administradora puede autorizar una posible duplicidad.");
+      }
 
     const envioId = validarIdPedido(
       req.params.envioId
@@ -2934,12 +3131,8 @@ export async function recibirDespachoTiendita(
           await bloquearFechasPedido([{fecha:diaRealPedido(fechaRecepcion),sede:TIENDITA}],session);
         }
           await generarEntradasRecepcionPedido(
-          pedido,
-          envio,
-          articulosRecibidos,
-          responsable,
-          fechaRecepcion,
-          session
+            pedido,envio,articulosRecibidos,responsable,fechaRecepcion,session,
+            {req,autorizacion:autorizacionDuplicidad}
           );
 
         // -------------------------------------
@@ -4355,7 +4548,8 @@ export async function regularizarEntradasPedido(req,res){
           generar,
           envio.responsableRecepcion||responsable,
           envio.fechaRecepcion,
-          session
+          session,
+        {req,regularizacion:true,autorizacion:{confirmar:datos.confirmado,motivo}}
         );
       }
       documento=await DocumentoInventario.findOne({

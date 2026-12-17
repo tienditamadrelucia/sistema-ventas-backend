@@ -1,4 +1,10 @@
 import mongoose from "mongoose";
+import {createHash} from "node:crypto";
+import {
+  buscarDuplicidadEntradaPedido,
+  advertirDuplicidadEntradaPedido,
+  autorizarDuplicidadEntradaPedido
+} from "../utils/duplicidadEntradasPedidos.js";
 import DocumentoInventario from "../models/DocumentoInventario.js";
 import Entrada from "../models/Entrada.js";
 import Salida from "../models/dbSalidas.js";
@@ -430,6 +436,73 @@ async function existenciaDocumento(
   return saldo.stockReal;
 }
 
+// CONTROL DE ENTRADAS MANUALES QUE PUEDEN REPETIR PEDIDOS
+async function comprobarDuplicidadManual(req,session,{tipo,sede,fecha,motivo,documento=null,accion,filas}){
+  if(tipo!=="ENTRADA"||sede!=="TIENDITA"||motivo!=="PRODUCCIÓN DEL MONASTERIO")return null;
+  const autorizacion=req.body?.autorizacionDuplicidad;
+  if(autorizacion!==undefined&&!esAdministrador(req)){
+    throw fallo(403,"Solamente la administradora puede autorizar una posible duplicidad.");
+  }
+  const coincidencias=[];
+  for(const fila of filas){
+    const anterior=fila.cantidadAnterior??0;
+    if(fila.cantidad<=anterior)continue;
+    const posibles=await buscarDuplicidadEntradaPedido({
+      sede,
+      fecha,
+      productoId:fila.productoId,
+      cantidad:fila.cantidad,
+      motivo,
+      origen:"MANUAL",
+      excluirEntradaId:fila.entradaId,
+      session
+    });
+    for(const posible of posibles){
+      coincidencias.push({
+        ...posible,
+        descripcion:fila.descripcion,
+        cantidadAnterior:anterior,
+        cantidadAdicional:fila.cantidad-anterior,
+        coincideCantidadAdicional:Math.abs(posible.cantidadRegistrada-(fila.cantidad-anterior))<=0.0000001,
+        entradaManualId:fila.entradaId?String(fila.entradaId):null
+      });
+    }
+  }
+  if(!coincidencias.length){
+    if(autorizacion!==undefined){
+      throw fallo(409,"Las entradas cambiaron desde la revisión. Consulte y confirme nuevamente sin la autorización anterior.");
+    }
+    return null;
+  }
+  const revisionDuplicidad=createHash("sha256").update(JSON.stringify({
+    accion,
+    sede,
+    fecha,
+    motivo,
+    documentoId:documento?String(documento._id):null,
+    version:documento?.__v??null,
+    filas:filas.map(f=>({
+      productoId:String(f.productoId),
+      cantidad:f.cantidad,
+      cantidadAnterior:f.cantidadAnterior??0,
+      entradaId:f.entradaId?String(f.entradaId):null
+    })).sort((a,b)=>a.productoId.localeCompare(b.productoId)),
+    coincidencias:[...coincidencias].sort((a,b)=>
+      a.productoId.localeCompare(b.productoId)||a.entradaId.localeCompare(b.entradaId)
+    )
+  })).digest("hex");
+  if(!autorizacion||autorizacion.revision!==revisionDuplicidad){
+    advertirDuplicidadEntradaPedido(
+      coincidencias.map(c=>({...c,revisionDuplicidad}))
+    );
+  }
+  if(typeof autorizacion!=="object"||Array.isArray(autorizacion)){
+    throw fallo(400,"Autorización de duplicidad inválida.");
+  }
+  const autorizada=autorizarDuplicidadEntradaPedido(req,autorizacion);
+  return {...autorizada,revisionDuplicidad,coincidencias};
+}
+
 // ==========================================
 // CREAR DOCUMENTO CON TODOS SUS ARTÍCULOS
 // ==========================================
@@ -669,6 +742,15 @@ const referencia=await siguienteReferenciaDocumento(tipo,session);
     });
   }
 
+  const autorizacionDuplicidad=await comprobarDuplicidadManual(req,session,{
+    tipo,
+    sede,
+    fecha,
+    motivo,
+    accion:"CREAR_DOCUMENTO",
+    filas:detalles
+  });
+
   // Comparar los artículos sin depender de su orden.
   const firmaArticulos = lista =>
     lista
@@ -790,8 +872,14 @@ const referencia=await siguienteReferenciaDocumento(tipo,session);
     }
   }
 
-  await documento.save({ session });
-
+  await documento.save({session});
+  if(autorizacionDuplicidad){
+    await auditarDocumento(req,session,"AUTORIZACION_DUPLICIDAD_PEDIDO",null,documento.toObject(),{
+      operacion:"CREAR_DOCUMENTO",
+      autorizacionDuplicidad,
+      claveOperacion:body.claveOperacion
+    });
+  }
   return {
     ok: true,
     id: String(documento._id),
@@ -972,7 +1060,22 @@ export async function revisarDocumento(
       session
     );
 
-  const antes = documento.toObject();
+  const autorizacionDuplicidad=eliminar?null:await comprobarDuplicidadManual(req,session,{
+    tipo:documento.tipo,
+    sede:documento.sede,
+    fecha:documento.fecha,
+    motivo:documento.motivo,
+    documento,
+    accion:"MODIFICAR_CANTIDAD",
+    filas:[{
+      productoId:producto._id,
+      descripcion:producto.descripcion,
+      cantidad,
+      cantidadAnterior:detalle.cantidad,
+      entradaId:detalle.entradaId
+    }]
+  });
+  const antes=documento.toObject();
 
   if (accion === "VERIFICAR") {
     if (documento.estado !== "PENDIENTE") {
@@ -1593,9 +1696,10 @@ async function cambiarArticulo(
     antes,
     documento.toObject(),
     {
-      motivoCorreccion: motivo,
-      articuloCorregidoId: articuloId,
-      claveOperacion: req.body.claveOperacion
+      motivoCorreccion:motivo,
+      articuloCorregidoId:articuloId,
+      claveOperacion:req.body.claveOperacion,
+      ...(autorizacionDuplicidad?{autorizacionDuplicidad}:{})
     }
   );
 
@@ -1670,7 +1774,21 @@ export async function agregarArticulo(req,session){
     throw fallo(400,"El producto no está marcado como producción del Monasterio.");
   }
   await Producto.updateOne({_id:productoId},{$inc:{__v:1}},{session});
+  const autorizacionDuplicidad=await comprobarDuplicidadManual(req,session,{
+    tipo:documento.tipo,
+    sede:documento.sede,
+    fecha:documento.fecha,
+    motivo:documento.motivo,
+    documento,
+    accion:"AGREGAR_ARTICULO",
+    filas:[{
+      productoId,
+      descripcion:producto.descripcion,
+      cantidad
+    }]
+  });
   const antes=documento.toObject();
+
   const movimiento=new Entrada({
     fecha:documento.fecha,
     sede:documento.sede,
@@ -1694,9 +1812,10 @@ export async function agregarArticulo(req,session){
     ...(produccion?{precioVenta:Number(producto.venta||0)}:{})
   });
   await documento.save({session});
-  await auditarDocumento(req,session,"AGREGAR_ARTICULO",antes,documento.toObject(),{
+    await auditarDocumento(req,session,"AGREGAR_ARTICULO",antes,documento.toObject(),{
     productoAgregadoId:productoId,
-    claveOperacion:req.body.claveOperacion
+    claveOperacion:req.body.claveOperacion,
+    ...(autorizacionDuplicidad?{autorizacionDuplicidad}:{})
   });
   return {
     ok:true,
