@@ -48,6 +48,7 @@ import cierreInventarioRoutes from "./routes/cierreInventario.js";
 import pedidosRoutes from "./routes/rou_pedidos.js";
 
 const app = express();
+const TIEMPO_INACTIVIDAD = 30 * 60 * 1000;
 app.set("trust proxy", 1);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -96,6 +97,7 @@ app.get("/api/ping", (req, res) => {
         secret: process.env.SESSION_SECRET,
         resave: false,
         saveUninitialized: false,
+        rolling: true,
 
         store: MongoStore.create({
           mongoUrl: process.env.MONGO_URI,
@@ -110,6 +112,61 @@ app.get("/api/ping", (req, res) => {
         }
       })
     ); 
+
+    // CONTROL GLOBAL DE INACTIVIDAD
+app.use((req, res, next) => {
+  const ruta = req.path;
+  if (
+    ruta === "/api/usuarios/login" ||
+    ruta === "/api/usuarios/logout" ||
+    req.method === "OPTIONS"
+  ) return next();
+
+  if (!ruta.startsWith("/api/") && !ruta.startsWith("/admin")) {
+    return next();
+  }
+
+  const sesion = req.session;
+
+  if (!sesion?.usuarioId) {
+    return res.status(401).json({
+      ok: false,
+      codigo: "SESION_EXPIRADA",
+      mensaje: "Debe iniciar sesión nuevamente."
+    });
+  }
+
+  if (!sesion.ultimaActividad) {
+    sesion.ultimaActividad = Date.now();
+  }
+
+  if (Date.now() - sesion.ultimaActividad >= TIEMPO_INACTIVIDAD) {
+    return sesion.destroy(error => {
+      if (error) {
+        console.error("Error cerrando sesión:", error);
+        return res.status(500).json({
+          ok: false,
+          mensaje: "Error cerrando la sesión"
+        });
+      }
+
+      res.clearCookie("sistemaventas.sid", {
+        httpOnly: true,
+        secure: true,
+        sameSite: "none",
+        path: "/"
+      });
+
+      return res.status(401).json({
+        ok: false,
+        codigo: "SESION_EXPIRADA",
+        mensaje: "Su sesión ha finalizado por inactividad."
+      });
+    });
+  }
+
+  next();
+});
 
     // ⭐ 3. MONTAR RUTAS SOLO DESPUÉS DE LA DB
     app.use("/api/usuarios", usuarios);

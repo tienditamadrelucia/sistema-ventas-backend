@@ -209,6 +209,7 @@ router.post("/login", async (req, res) => {
       }
 
       req.session.usuarioId = user._id.toString();
+      req.session.ultimaActividad = Date.now();
 
       return req.session.save(error => {
         if (error) {
@@ -266,6 +267,51 @@ router.get("/sesion/actual", async (req, res) => {
     );
   }
 });
+
+// RENOVAR ACTIVIDAD DE LA SESIÓN
+router.post("/sesion/actividad", (req, res) => {
+  if (!req.session?.usuarioId) {
+    return res.status(401).json({
+      ok: false,
+      codigo: "SESION_EXPIRADA",
+      mensaje: "Debe iniciar sesión nuevamente"
+    });
+  }
+  req.session.ultimaActividad = Date.now();
+  req.session.save(error => {
+    if (error) {
+      return res.status(500).json({
+        ok: false,
+        mensaje: "No se pudo actualizar la sesión"
+      });
+    }
+    return res.json({ ok: true });
+  });
+});
+
+// CERRAR SESIÓN
+router.post("/logout", (req, res) => {
+  const responder = () => {
+    res.clearCookie("sistemaventas.sid", {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      path: "/"
+    });
+    return res.json({ ok: true });
+  };
+  if (!req.session) return responder();
+  req.session.destroy(error => {
+    if (error) {
+      return res.status(500).json({
+        ok: false,
+        mensaje: "No se pudo cerrar la sesión"
+      });
+    }
+    return responder();
+  });
+});
+
 router.get("/", soloAdministrador, async (req, res) => {
   try {
     const usuarios = await Usuario.find().select("-clave");
