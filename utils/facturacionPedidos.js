@@ -63,34 +63,60 @@ export async function facturacionPedido(p,session){
 }
 
 // =========================================================
-// RESUMEN DE FACTURACIÓN
+// RESUMEN DE FACTURACIÓN DEL PEDIDO
 // =========================================================
 function resumenFacturacion(p,vinculos,porVenta){
-  const {solicitado,entregado}=cantidadesPedido(p),facturado=new Map();
-  for(const v of vinculos)for(const l of v.lineas)agregar(facturado,id(l.productoId),l.cantidad);
+  const {solicitado,entregado}=cantidadesPedido(p);
+  const facturado=new Map();
+
+  for(const v of vinculos){
+    for(const l of v.lineas){
+      agregar(facturado,id(l.productoId),l.cantidad);
+    }
+  }
+
   const pendientes=[];
-  let faltaEntregaFacturada=false,faltaFacturar=false;
+  let faltaEntregaFacturada=false;
+  let faltaFacturar=false;
+
   for(const [productoId,total] of solicitado){
     const porFacturar=cantidad(total-(facturado.get(productoId)||0));
-    const sinFactura=cantidad(Math.max(0,(entregado.get(productoId)||0)-(facturado.get(productoId)||0)));
+    const sinFactura=cantidad(
+      Math.max(0,(entregado.get(productoId)||0)-(facturado.get(productoId)||0))
+    );
+
     if(porFacturar>0)faltaFacturar=true;
-    if((facturado.get(productoId)||0)>(entregado.get(productoId)||0))faltaEntregaFacturada=true;
-    if(sinFactura>0)pendientes.push({
-      productoId,cantidad:sinFactura,
-      codigo:p.articulos.find(a=>id(a.productoId)===productoId)?.codigo,
-      descripcion:p.articulos.find(a=>id(a.productoId)===productoId)?.descripcion
-    });
+
+    if((facturado.get(productoId)||0)>(entregado.get(productoId)||0)){
+      faltaEntregaFacturada=true;
+    }
+
+    if(sinFactura>0){
+      pendientes.push({
+        productoId,
+        cantidad:sinFactura,
+        codigo:p.articulos.find(a=>id(a.productoId)===productoId)?.codigo,
+        descripcion:p.articulos.find(a=>id(a.productoId)===productoId)?.descripcion
+      });
+    }
   }
+
   const facturas=vinculos.map(v=>({
     ventaId:idVentaVinculo(v),
     factura:v.factura,
-    estado:porVenta.get(id(idVentaVinculo(v)))?.estado||"POR_VERIFICAR"
+    estado:porVenta.get(id(idVentaVinculo(v)))?.estado||"POR_VERIFICAR",
+    pagoTercero:v.pagoTercero?{
+      clienteFactura:v.pagoTercero.clienteFactura,
+      motivo:v.pagoTercero.motivo
+    }:null
   }));
+
   const estado=pendientes.length?"PENDIENTE_FACTURAR":
     !facturas.length?"SIN_FACTURA":
     facturas.some(f=>f.estado!=="CONTADO")?"PENDIENTE_PAGO":
     faltaFacturar?"FACTURADO_PARCIAL":
     faltaEntregaFacturada?"PAGADO_PENDIENTE_ENTREGA":"PAGADO";
+
   return {estado,pendientes,faltaFacturar,facturas};
 }
 
@@ -288,87 +314,215 @@ export function distribuirFacturaPedido(vendidos,solicitado,entregado,anteriores
 }
 
 // =========================================================
-// VINCULAR FACTURA A UN PEDIDO
+// VINCULAR FACTURA EXISTENTE AL PEDIDO
 // =========================================================
 export async function vincularVentaPedido({
-  pedidoId,venta,req,session,nueva=false,vistaPrevia=false,confirmacion=null
+  pedidoId,venta,req,session,nueva=false,vistaPrevia=false,
+  confirmacion=null,permitirPagoTercero=false,motivoTercero=null
 }){
-  if(!session?.inTransaction())throw fallo(500,"Falta la transacción de facturación.");
-  if(!mongoose.isValidObjectId(pedidoId))throw fallo(400,"Pedido inválido.");
+  if(!session?.inTransaction()){
+    throw fallo(500,"Falta la transacción de facturación.");
+  }
+  if(!mongoose.isValidObjectId(pedidoId)){
+    throw fallo(400,"Pedido inválido.");
+  }
   const p=await Pedido.findById(pedidoId).session(session);
-  if(!p||p.estado==="CANCELADO")throw fallo(409,"El pedido no está disponible.");
+  if(!p||p.estado==="CANCELADO"){
+    throw fallo(409,"El pedido no está disponible.");
+  }
   const sede=entregaDirectaRubio(p)?"MONASTERIO":"TIENDITA";
   comprobarAcceso(req,sede);
-  if((venta.sede||"TIENDITA")!==sede||venta.tipoMovimiento==="OTRO_INGRESO"||!["CONTADO","CREDITO"].includes(venta.estado)){
+  if(
+    (venta.sede||"TIENDITA")!==sede||
+    venta.tipoMovimiento==="OTRO_INGRESO"||
+    !["CONTADO","CREDITO"].includes(venta.estado)
+  ){
     throw fallo(409,"La factura no corresponde a la sede de entrega.");
   }
-  const otrosVinculos=await coleccion().find(filtroVentaVinculos(venta._id),{session}).toArray();
+
+  // =========================================================
+  // COMPROBAR VINCULACIONES EXISTENTES
+  // =========================================================
+  const otrosVinculos=await coleccion()
+    .find(filtroVentaVinculos(venta._id),{session}).toArray();
   const previos=otrosVinculos.filter(v=>id(v.pedidoId)===id(p._id));
-  if(previos.length>1)throw fallo(409,"La factura tiene vinculaciones duplicadas con este pedido.");
+  if(previos.length>1){
+    throw fallo(409,"La factura tiene vinculaciones duplicadas con este pedido.");
+  }
   if(previos.length){
-    if(vistaPrevia)return {yaVinculada:true,facturacion:await facturacionPedido(p,session)};
+    if(vistaPrevia){
+      return {
+        yaVinculada:true,
+        facturacion:await facturacionPedido(p,session)
+      };
+    }
     await aplicarEntregasFacturadas(p,req,session);
     return facturacionPedido(p,session);
   }
-  // VALIDAR CLIENTE
-  const cliente=await Cliente.findOne({identificacion:venta.cliente}).session(session).lean();
-  if(!cliente||(p.clienteId?id(p.clienteId)!==id(cliente._id):normalizar(cliente.nombreCompleto)!==normalizar(p.cliente))){
-    throw fallo(409,"El cliente de la factura no coincide con el pedido.");
+
+  // =========================================================
+  // COMPROBAR CLIENTE DE LA FACTURA
+  // =========================================================
+  const cliente=await Cliente.findOne({
+    identificacion:venta.cliente
+  }).session(session).lean();
+
+  if(!cliente){
+    throw fallo(409,"No se pudo identificar al cliente de la factura.");
   }
-  // CONSULTAR PRODUCTOS Y SALDOS DISPONIBLES
-  const vendidos=await Vendidos.find({factura:venta.factura,...sedeCredito(sede)}).sort({_id:1}).session(session).lean();
-  if(!vendidos.length)throw fallo(409,"No hay productos en la factura.");
+
+  const clienteDistinto=p.clienteId
+    ?id(p.clienteId)!==id(cliente._id)
+    :normalizar(cliente.nombreCompleto)!==normalizar(p.cliente);
+
+  // =========================================================
+  // AUTORIZACIÓN ADMINISTRATIVA DE FACTURAS DE TERCEROS
+  // =========================================================
+  let excepcionCliente=null;
+  let motivoAutorizado=null;
+
+  if(clienteDistinto){
+    if(
+      !permitirPagoTercero||
+      nueva||
+      req.usuarioCaja?.rol!=="ADMINISTRADOR"
+    ){
+      throw fallo(409,"El cliente de la factura no coincide con el pedido. La administradora debe autorizar la vinculación por número de factura.");
+    }
+
+    excepcionCliente={
+      clientePedido:String(p.cliente||""),
+      clientePedidoId:id(p.clienteId),
+      clienteFactura:String(cliente.nombreCompleto||venta.cliente),
+      clienteFacturaId:id(cliente._id),
+      identificacionFactura:String(venta.cliente||"")
+    };
+
+    if(!vistaPrevia){
+      motivoAutorizado=typeof motivoTercero==="string"
+        ?motivoTercero.trim():"";
+
+      if(!confirmacion||motivoAutorizado.length<5||motivoAutorizado.length>500){
+        throw fallo(400,"Confirme la vinculación e indique un motivo de 5 a 500 caracteres.");
+      }
+    }
+  }
+
+  // =========================================================
+  // DISTRIBUIR PRODUCTOS DE LA FACTURA
+  // =========================================================
+  const vendidos=await Vendidos.find({
+    factura:venta.factura,
+    ...sedeCredito(sede)
+  }).sort({_id:1}).session(session).lean();
+
+  if(!vendidos.length){
+    throw fallo(409,"No hay productos en la factura.");
+  }
+
   const {solicitado,entregado}=cantidadesPedido(p);
-  const anteriores=await coleccion().find({pedidoId:p._id},{session}).toArray();
-  const {lineas,restantes}=distribuirFacturaPedido(vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva);
-  // EVITAR DESCUENTOS ANTICIPADOS O DUPLICADOS
+  const anteriores=await coleccion()
+    .find({pedidoId:p._id},{session}).toArray();
+
+  const {lineas,restantes}=distribuirFacturaPedido(
+    vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva
+  );
+
+  // =========================================================
+  // CONTROLAR DESCUENTOS DE INVENTARIO
+  // =========================================================
   const consumido=new Map();
-  for(const v of anteriores)for(const a of v.aplicaciones||[])agregar(consumido,id(a.productoId),a.cantidad);
+
+  for(const v of anteriores){
+    for(const a of v.aplicaciones||[]){
+      agregar(consumido,id(a.productoId),a.cantidad);
+    }
+  }
+
   for(const l of lineas){
     if(l.descontado){
-      if(venta.estado!=="CONTADO")throw fallo(409,"La factura tiene un descuento histórico de inventario por revisar.");
+      if(venta.estado!=="CONTADO"){
+        throw fallo(409,"La factura tiene un descuento histórico de inventario por revisar.");
+      }
       const k=id(l.productoId);
       if(suma(consumido.get(k)||0,l.cantidad)>(entregado.get(k)||0)){
         throw fallo(409,"La factura ya descontó mercancía pendiente de entrega. Solicite la regularización del anticipo.");
       }
       agregar(consumido,k,l.cantidad);
-    }else await productoNormal(l.productoId,sede,session);
+    }else{
+      await productoNormal(l.productoId,sede,session);
+    }
   }
-  // PREPARAR VISTA PREVIA DE LA VINCULACIÓN
+
+  // =========================================================
+  // GENERAR VISTA PREVIA PARA CONFIRMAR
+  // =========================================================
   const datosPropuesta=lineas.map(l=>({
     vendidoId:id(l.vendidoId),
     productoId:id(l.productoId),
     cantidad:l.cantidad
   }));
+
   const firma=JSON.stringify({
     ventaId:id(venta._id),
     versionVenta:venta.__v??0,
     pedidoId:id(p._id),
     versionPedido:p.__v,
     datosPropuesta,
-    lineas:lineas.map(l=>l.descontado)
+    lineas:lineas.map(l=>l.descontado),
+    ...(excepcionCliente?{excepcionCliente}:{})
   });
-  if(vistaPrevia)return {
-    firma,
-    lineas:datosPropuesta.map(l=>{
-      const a=p.articulos.find(a=>id(a.productoId)===l.productoId);
-      return {...l,codigo:a?.codigo,descripcion:a?.descripcion||l.productoId};
-    }),
-    restantes
-  };
-  // VALIDAR CONFIRMACIÓN
+
+  if(vistaPrevia){
+    return {
+      firma,
+      excepcionCliente,
+      lineas:datosPropuesta.map(l=>{
+        const a=p.articulos.find(a=>id(a.productoId)===l.productoId);
+        return {
+          ...l,
+          codigo:a?.codigo,
+          descripcion:a?.descripcion||l.productoId
+        };
+      }),
+      restantes
+    };
+  }
+
   if(confirmacion!==null&&confirmacion!==firma){
     throw fallo(409,"Las cantidades disponibles cambiaron. Consulte la factura nuevamente.");
   }
+
   if(!nueva&&restantes.length&&confirmacion===null){
     throw fallo(409,"La factura incluye otros productos o cantidades. Consulte y confirme la distribución desde la pantalla actualizada de Pedidos.");
   }
-  // EVITAR OPERACIONES SIMULTÁNEAS
-  const lock=await Pedido.updateOne({_id:p._id,__v:p.__v},{$inc:{__v:1}},{session});
-  if(lock.matchedCount!==1)throw fallo(409,"El pedido cambió. Consulte de nuevo.");
-  const bloqueoVenta=await Venta.collection.updateOne({_id:venta._id},{$inc:{__v:1}},{session});
-  if(bloqueoVenta.matchedCount!==1)throw fallo(409,"La factura cambió. Consulte de nuevo.");
-  // GUARDAR VINCULACIÓN
+
+  // =========================================================
+  // BLOQUEAR OPERACIONES SIMULTÁNEAS
+  // =========================================================
+  const lock=await Pedido.updateOne(
+    {_id:p._id,__v:p.__v},
+    {$inc:{__v:1}},
+    {session}
+  );
+
+  if(lock.matchedCount!==1){
+    throw fallo(409,"El pedido cambió. Consulte de nuevo.");
+  }
+
+  const bloqueoVenta=await Venta.collection.updateOne(
+    {_id:venta._id},
+    {$inc:{__v:1}},
+    {session}
+  );
+
+  if(bloqueoVenta.matchedCount!==1){
+    throw fallo(409,"La factura cambió. Consulte de nuevo.");
+  }
+
+  // =========================================================
+  // REGISTRAR VINCULACIÓN Y AUTORIZACIÓN
+  // =========================================================
   await coleccion().insertOne({
     ventaId:venta._id,
     pedidoId:p._id,
@@ -377,12 +531,20 @@ export async function vincularVentaPedido({
     lineas,
     aplicaciones:[],
     creadoEl:new Date(),
-    usuarioId:req.usuarioCaja._id
+    usuarioId:req.usuarioCaja._id,
+    ...(excepcionCliente?{
+      pagoTercero:{
+        ...excepcionCliente,
+        motivo:motivoAutorizado,
+        autorizadoPor:req.usuarioCaja._id,
+        fecha:new Date()
+      }
+    }:{})
   },{session});
+
   await aplicarEntregasFacturadas(p,req,session);
   return facturacionPedido(p,session);
 }
-
 // =========================================================
 // COMPROBAR ENTREGAS ANTES DEL CIERRE MENSUAL DE INVENTARIO
 // =========================================================
