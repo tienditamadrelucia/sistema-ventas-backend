@@ -3567,10 +3567,14 @@ return {
   }
 }
 
-// VINCULAR FACTURA EXISTENTE A UN PEDIDO
+// =========================================================
+// VINCULAR FACTURA EXISTENTE A UNO O VARIOS PEDIDOS
+// =========================================================
 export async function vincularFacturaPedido(req,res){
   try{
     const sede=sedeOperacionPedido(req);
+
+    // CONSULTAR Y VINCULAR FACTURA
     const resultado=await transaccionPedido(async session=>{
       const venta=await buscarVentaCredito(
         Number(req.body?.factura),
@@ -3582,9 +3586,23 @@ export async function vincularFacturaPedido(req,res){
         pedidoId:req.params.id,
         venta,
         req,
-        session
+        session,
+        vistaPrevia:req.body?.vistaPrevia===true,
+        confirmacion:typeof req.body?.confirmacion==="string"
+          ?req.body.confirmacion
+          :null
       });
     });
+
+    // DEVOLVER PROPUESTA ANTES DE CONFIRMAR
+    if(req.body?.vistaPrevia===true){
+      return res.json({
+        ok:true,
+        propuesta:resultado
+      });
+    }
+
+    // CONFIRMAR VINCULACIÓN
     return res.json({
       ok:true,
       facturacion:resultado,

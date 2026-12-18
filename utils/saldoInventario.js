@@ -5,16 +5,15 @@ import Vendidos from "../models/dbVendidos.js";
 import Ventas from "../models/dbVentas.js";
 import {fallo} from "./controlCaja.js";
 
-export const filtroSedeStock=sede=>sede==="MONASTERIO"
-  ?{sede}
-  :{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
-
+// =========================================================
+// FUNCIONES AUXILIARES
+// =========================================================
+export const filtroSedeStock=sede=>sede==="MONASTERIO"?{sede}:{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
 const prioridadBase={
   CIERRE_MENSUAL:3,
   APERTURA_APLICADA:2,
   INVENTARIO_FISICO:1
 };
-
 function fechaValida(valor){
   if(valor==null)return null;
   const fecha=new Date(valor);
@@ -25,31 +24,23 @@ function fechaValida(valor){
 // MOVIMIENTOS DE INVENTARIO ORIGINADOS POR VENTAS
 // =========================================================
 export async function movimientosVentaInventario(productoId,sede,session,opciones={}){
-  if(!["TIENDITA","MONASTERIO"].includes(sede)){
-    throw fallo(400,"Sede inválida.");
-  }
+  if(!["TIENDITA","MONASTERIO"].includes(sede))throw fallo(400,"Sede inválida.");
   const desde=opciones.desde!=null?fechaValida(opciones.desde):null;
   const hasta=opciones.hasta!=null?fechaValida(opciones.hasta):null;
   if((opciones.desde!=null&&!desde)||(opciones.hasta!=null&&!hasta)){
     throw fallo(400,"Fecha de inventario inválida.");
   }
-  if(productoId==null&&opciones.todosProductos!==true){
-    throw fallo(400,"Producto inválido.");
-  }
+  if(productoId==null&&opciones.todosProductos!==true)throw fallo(400,"Producto inválido.");
   const condiciones=[filtroSedeStock(sede)];
-  if(!opciones.incluirCreditos){
-    condiciones.push({$or:[
-      {descuentaInventario:{$ne:false}},
-      {entregasPedido:{$exists:true,$ne:[]}}
-    ]});
-  }
+  if(!opciones.incluirCreditos)condiciones.push({$or:[
+    {descuentaInventario:{$ne:false}},
+    {entregasPedido:{$exists:true,$ne:[]}}
+  ]});
   const filtro={$and:condiciones};
   if(productoId!=null)filtro.productoId=productoId;
   if(opciones.excluirFactura!=null)filtro.factura={$ne:opciones.excluirFactura};
 
-  // =======================================================
-  // CONSULTAR VENTAS Y FACTURAS
-  // =======================================================
+  // CONSULTAR PRODUCTOS VENDIDOS Y CABECERAS DE FACTURAS
   const vendidos=await Vendidos.aggregate([
     {$match:filtro},
     {$lookup:{
@@ -72,9 +63,7 @@ export async function movimientosVentaInventario(productoId,sede,session,opcione
   const movimientos=[],creditos=[],incidencias=[];
   const enRango=f=>(!desde||f>=desde)&&(!hasta||f<hasta);
 
-  // =======================================================
-  // CLASIFICAR MOVIMIENTOS
-  // =======================================================
+  // VALIDAR FACTURAS
   for(const vendido of vendidos){
     const error=mensaje=>incidencias.push(`Factura ${vendido.factura}: ${mensaje}`);
     if(vendido.cabeceras.length!==1){
@@ -113,46 +102,38 @@ export async function movimientosVentaInventario(productoId,sede,session,opcione
       productoId:vendido.productoId
     };
 
-    // CRÉDITOS INFORMATIVOS
+    // VENTAS A CRÉDITO: INFORMACIÓN SIN DUPLICAR DESCUENTOS
     if(opciones.incluirCreditos&&venta.estado==="CREDITO"&&enRango(fecha)){
-      creditos.push({
-        ...datos,_id:vendido._id,fecha,cantidad:vendido.cantidad
-      });
+      creditos.push({...datos,_id:vendido._id,fecha,cantidad:vendido.cantidad});
     }
 
-    // =====================================================
-    // ENTREGAS DE PEDIDOS
-    // =====================================================
+    // ENTREGAS DE UNO O VARIOS PEDIDOS
     if(entregas.length){
       if(vendido.descuentaInventario!==false||vendido.cantidad<=0){
         error("la venta tiene un descuento de inventario inconsistente.");
         continue;
       }
-      const eventos=new Set(),pedidos=new Set(),filas=[];
+      const eventos=new Set(),filas=[];
       let total=0,invalida=false;
       for(const e of entregas){
         const f=fechaValida(e.fecha);
         if(!e._id||!e.pedidoId||!e.eventoEntrega||!f||
-          !Number.isFinite(e.cantidad)||e.cantidad<=0||
-          eventos.has(e.eventoEntrega)){
+          !Number.isFinite(e.cantidad)||e.cantidad<=0||eventos.has(e.eventoEntrega)){
           invalida=true;
           break;
         }
         eventos.add(e.eventoEntrega);
-        pedidos.add(String(e.pedidoId));
         total+=e.cantidad;
-        if(enRango(f)){
-          filas.push({
-            ...datos,
-            _id:e._id,
-            pedidoId:e.pedidoId,
-            fecha:f,
-            cantidad:e.cantidad,
-            origen:"Entrega de pedido"
-          });
-        }
+        if(enRango(f))filas.push({
+          ...datos,
+          _id:e._id,
+          pedidoId:e.pedidoId,
+          fecha:f,
+          cantidad:e.cantidad,
+          origen:"Entrega de pedido"
+        });
       }
-      if(invalida||pedidos.size!==1||total-vendido.cantidad>0.000001){
+      if(invalida||total-vendido.cantidad>0.000001){
         error("las entregas no coinciden con la cantidad facturada.");
         continue;
       }
@@ -160,11 +141,8 @@ export async function movimientosVentaInventario(productoId,sede,session,opcione
       continue;
     }
 
-    // =====================================================
-    // VENTAS NORMALES
-    // =====================================================
-    if(vendido.descuentaInventario===false||
-      venta.estado==="CREDITO"||!enRango(fecha))continue;
+    // VENTAS NORMALES: CONSERVAR DESCUENTOS HISTÓRICOS
+    if(vendido.descuentaInventario===false||venta.estado==="CREDITO"||!enRango(fecha))continue;
     movimientos.push({
       ...datos,
       _id:vendido._id,
@@ -176,19 +154,17 @@ export async function movimientosVentaInventario(productoId,sede,session,opcione
   return {movimientos,creditos,incidencias};
 }
 
-// CALCULAR EXISTENCIAS DESDE LA BASE DE INVENTARIO VIGENTE
+// =========================================================
+// CALCULAR EXISTENCIAS DESDE LA APERTURA VIGENTE
+// =========================================================
 export async function saldoInventario(producto,sede,session,opciones={}){
-  if(!["TIENDITA","MONASTERIO"].includes(sede)){
-    throw fallo(400,"Sede inválida.");
-  }
+  if(!["TIENDITA","MONASTERIO"].includes(sede))throw fallo(400,"Sede inválida.");
   const hasta=opciones.hasta!=null?fechaValida(opciones.hasta):null;
-  if(opciones.hasta!=null&&!hasta){
-    throw fallo(400,"Fecha de inventario inválida.");
-  }
+  if(opciones.hasta!=null&&!hasta)throw fallo(400,"Fecha de inventario inválida.");
   const db=mongoose.connection.db;
   const opcionesMongo={session:session||undefined};
 
-  // APERTURAS DE INVENTARIO
+  // CONSULTAR APERTURAS DE INVENTARIO
   const aperturas=await db.collection("aperturasStockInventario").find({
     productoId:producto._id,sede
   },opcionesMongo).toArray();
@@ -206,42 +182,35 @@ export async function saldoInventario(producto,sede,session,opciones={}){
     });
   }
 
-  // CIERRES MENSUALES
+  // CONSULTAR CIERRES MENSUALES
   const cierres=await db.collection("cierresInventario").find({
     sede,"detalles.productoId":producto._id
   },opcionesMongo).toArray();
   for(const cierre of cierres){
-    const detalle=cierre.detalles.find(
-      fila=>String(fila.productoId)===String(producto._id)
-    );
-    if(detalle){
-      bases.push({
-        fecha:new Date(cierre.fechaFin),
-        stock:detalle.stockFinal,
-        origen:"CIERRE_MENSUAL"
-      });
-    }
+    const detalle=cierre.detalles.find(fila=>String(fila.productoId)===String(producto._id));
+    if(detalle)bases.push({
+      fecha:new Date(cierre.fechaFin),
+      stock:detalle.stockFinal,
+      origen:"CIERRE_MENSUAL"
+    });
   }
+
+  // VALIDAR BASES DE INVENTARIO
   for(const base of bases){
     if(!Number.isFinite(base.fecha.getTime())){
       throw fallo(409,"Existe una apertura de inventario con fecha inválida.");
     }
   }
-  const aplicables=bases
-    .filter(base=>!hasta||base.fecha<=hasta)
-    .sort((a,b)=>b.fecha-a.fecha||
-      prioridadBase[b.origen]-prioridadBase[a.origen]);
-
+  const aplicables=bases.filter(base=>!hasta||base.fecha<=hasta)
+    .sort((a,b)=>b.fecha-a.fecha||prioridadBase[b.origen]-prioridadBase[a.origen]);
   let stockInicial=Number(producto.stock??0);
   let desde=null;
   let origenBase="STOCK_PRODUCTO";
 
+  // DETERMINAR SALDO INICIAL
   if(aplicables.length){
     const elegida=aplicables[0];
-    const iguales=aplicables.filter(b=>
-      b.fecha.getTime()===elegida.fecha.getTime()&&
-      b.origen===elegida.origen
-    );
+    const iguales=aplicables.filter(b=>b.fecha.getTime()===elegida.fecha.getTime()&&b.origen===elegida.origen);
     if(iguales.some(b=>b.stock!==elegida.stock)){
       throw fallo(409,"Existen bases de inventario contradictorias para este producto.");
     }
@@ -249,9 +218,7 @@ export async function saldoInventario(producto,sede,session,opciones={}){
     desde=elegida.fecha;
     origenBase=elegida.origen;
   }else if(aperturas.length){
-    const primera=[...aperturas].sort(
-      (a,b)=>new Date(a.fechaBase)-new Date(b.fechaBase)
-    )[0];
+    const primera=[...aperturas].sort((a,b)=>new Date(a.fechaBase)-new Date(b.fechaBase))[0];
     stockInicial=primera.stockAnterior;
     origenBase="STOCK_ANTERIOR";
   }
@@ -259,7 +226,7 @@ export async function saldoInventario(producto,sede,session,opciones={}){
     throw fallo(409,"El stock inicial del producto no es válido.");
   }
 
-  // FILTRAR MOVIMIENTOS POSTERIORES A LA BASE
+  // FILTRAR MOVIMIENTOS POR FECHA Y SEDE
   const fechas={
     ...(desde?{$gte:desde}:{}),
     ...(hasta?{$lt:hasta}:{})
@@ -269,35 +236,38 @@ export async function saldoInventario(producto,sede,session,opciones={}){
     ...filtroSedeStock(sede),
     ...(Object.keys(fechas).length?{fecha:fechas}:{})
   };
+
+  // CONSULTAR ENTRADAS
   const entradas=await Entrada.find(filtro)
     .select("cantidad").session(session||null).lean();
+
+  // CONSULTAR SALIDAS NO CORRESPONDIENTES A VENTAS
   const salidas=await Salida.find(filtro)
     .select("cantidad").session(session||null).lean();
 
-  // VENTAS NORMALES Y ENTREGAS DE PEDIDOS
+  // CONSULTAR VENTAS Y ENTREGAS FACTURADAS
   const {movimientos,incidencias}=await movimientosVentaInventario(
     producto._id,sede,session,{
-      desde,
-      hasta,
+      desde,hasta,
       excluirFactura:opciones.excluirFactura
     }
   );
 
+  // CALCULAR TOTALES
   function sumar(lista){
     return lista.reduce((suma,fila)=>{
-      if(typeof fila.cantidad!=="number"||
-        !Number.isFinite(fila.cantidad)){
+      if(typeof fila.cantidad!=="number"||!Number.isFinite(fila.cantidad)){
         throw fallo(409,"Hay cantidades inválidas en el inventario del producto.");
       }
       return suma+fila.cantidad;
     },0);
   }
-
   const totalEntradas=sumar(entradas);
   const totalSalidas=sumar(salidas);
   const totalVentas=sumar(movimientos);
   const existencia=stockInicial+totalEntradas-totalSalidas-totalVentas;
 
+  // DEVOLVER EXISTENCIA REAL
   return {
     stockInicial,
     fechaBase:desde,
