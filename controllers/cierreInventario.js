@@ -3,8 +3,9 @@ import mongoose from "mongoose";
 import Producto from "../models/Producto.js";
 import Entrada from "../models/Entrada.js";
 import Salida from "../models/dbSalidas.js";
-import Vendidos from "../models/dbVendidos.js";
 import Ventas from "../models/dbVentas.js";
+import {movimientosVentaInventario} from "../utils/saldoInventario.js";
+import {incidenciasEntregasCierre} from "../utils/facturacionPedidos.js";
 import Gastos from "../models/dbGastos.js";
 import Caja from "../models/dbCaja.js";
 import Inventario from "../models/dbInventario.js";
@@ -14,6 +15,7 @@ import {createHash} from "node:crypto";
 import {tocarDias} from "../utils/transaccionCaja.js";
 import {aperturaDesdeInventario} from "../utils/aperturaDesdeInventario.js";
 import {fallo,comprobarAcceso} from "../utils/controlCaja.js";
+
 const filtroSedeCierre=sede=>sede==="MONASTERIO"?{sede}:{$or:[{sede:"TIENDITA"},{sede:{$exists:false}}]};
 const modelos=[Entrada,Salida,Ventas,Gastos,Caja,Inventario,Ingresos];
 const tolerancia=0.000001;
@@ -25,68 +27,99 @@ function periodoCierre(anio,mes){
   if(!Number.isSafeInteger(a)||a<2000||a>9999||!Number.isSafeInteger(m)||m<1||m>12)throw fallo(400,"Seleccione un mes y un año válidos.");
   return {anio:a,mes:m,inicio:new Date(Date.UTC(a,m-1,1)),fin:new Date(Date.UTC(a,m,1))};
 }
-function resumenCierre(productos,entradas,salidas,vendidos,anterior,inicio,fin){
+// =========================================================
+// RESUMEN DEL INVENTARIO EN EL PERÍODO
+// =========================================================
+// =========================================================
+// RESUMEN DEL INVENTARIO EN EL PERÍODO
+// =========================================================
+function resumenCierre(productos,entradas,salidas,ventasInventario,creditos,anterior){
   const incidencias=[];
   const bases=new Map((anterior?.detalles||[]).map(f=>[String(f.productoId),f.stockFinal]));
   const mapa=new Map(productos.map(p=>{
     const id=String(p._id);
     const base=bases.has(id)?bases.get(id):null;
     return [id,{
-      productoId:id,codigo:p.codigo,descripcion:p.descripcion||"SIN DESCRIPCIÓN",unidad:p.medida||"",
-      stockInicial:base,stockInicialReferencia:p.stock??null,versionProductoAntes:p.__v??0,
-      baseConfirmada:cantidadValida(base),entradas:0,salidas:0,ventasContado:0,ventasCredito:0,
-      stockFinal:null,stockFinalSimulado:null
+      productoId:id,
+      codigo:p.codigo,
+      descripcion:p.descripcion||"SIN DESCRIPCIÓN",
+      unidad:p.medida||"",
+      stockInicial:base,
+      stockInicialReferencia:p.stock??null,
+      versionProductoAntes:p.__v??0,
+      baseConfirmada:cantidadValida(base),
+      entradas:0,
+      salidas:0,
+      ventasContado:0,
+      ventasCredito:0,
+      stockFinal:null,
+      stockFinalSimulado:null
     }];
   }));
+
+  // =========================================================
+  // ACUMULAR MOVIMIENTOS
+  // =========================================================
   function sumar(fila,campo){
     const producto=mapa.get(String(fila.productoId));
     if(!producto){
-      incidencias.push({motivo:"Movimiento de un producto que ya no existe en esta sede.",id:String(fila._id),productoId:String(fila.productoId)});
+      incidencias.push({
+        motivo:"Movimiento de un producto que ya no existe en esta sede.",
+        id:String(fila._id),
+        productoId:String(fila.productoId)
+      });
       return;
     }
     if(!cantidadValida(fila.cantidad)){
-      incidencias.push({motivo:"Cantidad inválida en un movimiento.",id:String(fila._id),codigo:producto.codigo});
+      incidencias.push({
+        motivo:"Cantidad inválida en un movimiento.",
+        id:String(fila._id),
+        codigo:producto.codigo
+      });
       return;
     }
     producto[campo]+=fila.cantidad;
-    if(!Number.isFinite(producto[campo]))incidencias.push({motivo:"La suma de cantidades supera el rango permitido.",codigo:producto.codigo});
+    if(!Number.isFinite(producto[campo])){
+      incidencias.push({
+        motivo:"La suma de cantidades supera el rango permitido.",
+        codigo:producto.codigo
+      });
+    }
   }
+
   entradas.forEach(f=>sumar(f,"entradas"));
   salidas.forEach(f=>sumar(f,"salidas"));
-  for(const fila of vendidos){
-    if(fila.cabeceras.length!==1){
-      incidencias.push({motivo:"Detalle vendido sin una factura única en la sede.",id:String(fila._id),factura:fila.factura});
-      continue;
-    }
-    const venta=fila.cabeceras[0],fecha=new Date(venta.fecha);
-    if(venta.fecha==null||!Number.isFinite(fecha.getTime())){
-      incidencias.push({motivo:"Factura con fecha inválida.",factura:fila.factura});
-      continue;
-    }
-    if(fecha<inicio||fecha>=fin)continue;
-    if(fila.descuentaInventario===false&&venta.estado!=="CREDITO")continue;
-    if(venta.tipoMovimiento&&venta.tipoMovimiento!=="VENTA"){
-      incidencias.push({motivo:"Un ingreso que no es venta tiene productos vendidos asociados.",factura:fila.factura});
-      continue;
-    }
-    if(!["CONTADO","CREDITO"].includes(venta.estado)){
-      incidencias.push({motivo:"Factura sin estado CONTADO o CREDITO válido.",factura:fila.factura});
-      continue;
-    }
-    sumar(fila,venta.estado==="CREDITO"?"ventasCredito":"ventasContado");
-  }
+
+  // VENTAS QUE AFECTAN REALMENTE AL INVENTARIO
+  ventasInventario.forEach(f=>sumar(f,"ventasContado"));
+
+  // CRÉDITOS REGISTRADOS: CONTROL INFORMATIVO
+  creditos.forEach(f=>sumar(f,"ventasCredito"));
+
+  // =========================================================
+  // CALCULAR EXISTENCIAS FINALES
+  // =========================================================
   const detalles=[...mapa.values()].map(f=>{
     const variacion=f.entradas-f.salidas-f.ventasContado;
     if(f.baseConfirmada){
       f.stockFinal=f.stockInicial+variacion;
-      if(f.stockFinal<0&&f.stockFinal>=-tolerancia)f.stockFinal=0;
+      if(f.stockFinal<0&&f.stockFinal>=-tolerancia){
+        f.stockFinal=0;
+      }
     }else if(typeof f.stockInicialReferencia==="number"&&Number.isFinite(f.stockInicialReferencia)){
       f.stockFinalSimulado=f.stockInicialReferencia+variacion;
     }
     return f;
-  }).sort((a,b)=>String(a.descripcion).localeCompare(String(b.descripcion),"es",{numeric:true,sensitivity:"base"})||String(a.productoId).localeCompare(String(b.productoId)));
+  }).sort((a,b)=>
+    String(a.descripcion).localeCompare(String(b.descripcion),"es",{
+      numeric:true,
+      sensitivity:"base"
+    })||String(a.productoId).localeCompare(String(b.productoId))
+  );
+
   return {detalles,incidencias};
 }
+
 function conciliarFisico(detalles,registros,productos,anterior,incidencias){
   const mapaProductos=new Map(productos.map(p=>[String(p._id),p]));
   const mapa=new Map();
@@ -185,19 +218,18 @@ export async function leerVistaPreviaCierreInventario(req,session){
   const baseParaCalculo=anterior||{detalles:[...basesConfirmadas].map(([productoId,stockFinal])=>({productoId,stockFinal}))};
   const entradas=await Entrada.find(filtroPeriodo).select("productoId cantidad cierre").session(session).lean();
   const salidas=await Salida.find(filtroPeriodo).select("productoId cantidad cierre").session(session).lean();
-  const vendidos=await Vendidos.aggregate([
-    {$match:filtroSede},
-    {$lookup:{
-      from:Ventas.collection.name,
-      let:{numeroFactura:"$factura"},
-      pipeline:[
-        {$match:{...filtroSede,$expr:{$eq:["$factura","$$numeroFactura"]}}},
-        {$project:{fecha:1,estado:1,tipoMovimiento:1}}
-      ],
-      as:"cabeceras"
-    }},
-    {$project:{productoId:1,factura:1,cantidad:1,descuentaInventario:1,cabeceras:1}}
-  ]).session(session);
+
+// =========================================================
+// CONSULTAR VENTAS Y ENTREGAS DE PEDIDOS
+// =========================================================
+const {movimientos,creditos,incidencias:incidenciasVentas}=await movimientosVentaInventario(null,sede,session,{
+  todosProductos:true,
+  incluirCreditos:true,
+  desde:inicio,
+  hasta:fin
+});
+const incidenciasPedidos=await incidenciasEntregasCierre(sede,inicio,fin,session);
+
   let documentosCerradosAnteriores=false;
   const idsFisicosAnteriores=(anterior?.detalles||[]).flatMap(f=>f.inventarioIds||[]);
   for(const Modelo of modelos){
@@ -208,7 +240,14 @@ export async function leerVistaPreviaCierreInventario(req,session){
       break;
     }
   }
-  const {detalles,incidencias}=resumenCierre(productos,entradas,salidas,vendidos,baseParaCalculo,inicio,fin);
+  // =========================================================
+// CALCULAR RESUMEN Y CONSOLIDAR INCIDENCIAS
+// =========================================================
+  const {detalles,incidencias}=resumenCierre(productos,entradas,salidas,movimientos,creditos,baseParaCalculo);
+    incidencias.push(
+    ...incidenciasVentas.map(motivo=>({motivo})),
+    ...incidenciasPedidos
+  );
   if(apertura)incidencias.push(...apertura.incidencias);
   if(especial){
     const fisicos=await Inventario.find({...filtroSede,fecha:{$gte:fin,$lt:new Date(fin.getTime()+86400000)}}).session(session).lean();

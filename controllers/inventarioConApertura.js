@@ -97,10 +97,13 @@ export async function stockRealConApertura(
       ...saldo,
 
       advertencia:
-        saldo.stockReal < 0
-          ? "Existencia negativa: comunicar a la administradora."
-          : ""
+        saldo.stockReal===null
+        ? "Existencia pendiente de revisión. Hay movimientos inconsistentes."
+        : saldo.stockReal<0
+        ? "Existencia negativa: comunicar a la administradora."
+        : ""
     });
+    
   } catch (error) {
     return responder(res, error);
   }

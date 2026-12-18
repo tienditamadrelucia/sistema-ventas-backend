@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
-
+import {actualizarEstadoCredito} from "../utils/saldoCredito.js";
+import {ventaVinculada,vincularVentaPedido} from "../utils/facturacionPedidos.js";
 import Ventas from "../models/dbVentas.js";
 import Vendidos from "../models/dbVendidos.js";
 import Moneda from "../models/dbMoneda.js";
@@ -273,6 +274,12 @@ export async function guardarOperacionCompleta(req, res) {
 
     const body = req.body || {};
     const datos = body.venta || {};
+    if(body.pedidoId!=null&&(
+      typeof body.pedidoId!=="string"||
+      !/^[a-f\d]{24}$/i.test(body.pedidoId)
+    )){
+      throw fallo(400,"Pedido inválido.");
+    }
 
     if (
       typeof body.operacionId !== "string" ||
@@ -321,6 +328,7 @@ export async function guardarOperacionCompleta(req, res) {
     ok: true,
     factura: aplicada.factura,
     idVenta: aplicada._id,
+    versionVenta:aplicada.__v||0,
     repetida: true,
     advertencias:
       aplicada.ultimaOperacionAlertas || []
@@ -413,6 +421,13 @@ export async function guardarOperacionCompleta(req, res) {
         .session(session)
         .lean();
 
+        if(anteriores.some(a=>a.entregasPedido?.length)){
+          throw fallo(409,"La factura tiene entregas de pedidos registradas. Requiere revisión administrativa.");
+          }
+          if(venta.estado==="CREDITO"&&anteriores.some(a=>a.descuentaInventario!==false)){
+          throw fallo(409,"La factura tiene un descuento histórico de inventario por revisar.");
+          }
+
       renglonesAnterioresHuevos = anteriores;
 
       for (const renglon of anteriores) {
@@ -445,6 +460,13 @@ export async function guardarOperacionCompleta(req, res) {
           costo
         );
       }
+    }
+
+    if(venta&&await ventaVinculada(venta._id,session)){
+      throw fallo(409,"La factura está vinculada a un pedido. Su corrección requiere revisión administrativa.");
+    }
+    if(body.pedidoId&&venta){
+      throw fallo(409,"Vincule la factura existente desde Pedidos.");
     }
 
     const esVentaNueva = !venta;
@@ -620,7 +642,7 @@ for (const anterior of renglonesAnterioresHuevos) {
       lineas.push({
   ...datosCosto,
 
-  descuentaInventario: body.modoCredito
+  descuentaInventario: body.pedidoId||body.sinPago||body.modoCredito
     ? false
     : (
         entregasAnteriores.get(
@@ -751,6 +773,13 @@ const advertencias = [
       estado: body.sinPago || body.modoCredito
         ? "CREDITO"
         : "CONTADO",
+
+      origenCredito:Boolean(
+      body.sinPago||
+      body.modoCredito||
+      venta.origenCredito||
+      venta.estado==="CREDITO"
+    ),
 
       sede,
       tipoMovimiento: "VENTA"
@@ -989,6 +1018,44 @@ if(existente){
       }).save({ session });
     }
 
+    if(venta.origenCredito){
+  const credito=await actualizarEstadoCredito(
+    venta.toObject(),session,{
+      usuarioId:req.usuarioCaja?._id
+    }
+  );
+  if(!credito?.verificable){
+    throw fallo(409,credito?.mensaje||"No se pudo verificar el saldo de la factura.");
+  }
+}
+
+let facturacion=null;
+let versionConfirmada=venta.__v||0;
+
+if(body.pedidoId){
+  const ventaConfirmada=await Ventas.findById(venta._id)
+    .session(session).lean();
+  if(!ventaConfirmada){
+    throw fallo(409,"No se pudo confirmar la factura.");
+  }
+  facturacion=await vincularVentaPedido({
+    pedidoId:body.pedidoId,
+    venta:ventaConfirmada,
+    req,
+    session,
+    nueva:true
+  });
+}
+
+if(venta.origenCredito||body.pedidoId){
+  const confirmada=await Ventas.findById(venta._id)
+    .select("__v").session(session).lean();
+  if(!confirmada){
+    throw fallo(409,"No se pudo confirmar la versión de la factura.");
+  }
+  versionConfirmada=confirmada.__v||0;
+}
+
     // IDENTIFICAR LA OPERACIÓN PARA RECONOCER REINTENTOS
     await Ventas.collection.updateOne(
   {
@@ -1048,7 +1115,8 @@ if (advertencias.length) {
   idVenta: venta._id,
   idPago: pago?._id || null,
   idVuelto: vuelto?._id || null,
-  versionVenta: venta.__v || 0,
+  versionVenta:versionConfirmada,
+  facturacion,
   advertencias
 });
 

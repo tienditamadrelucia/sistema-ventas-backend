@@ -33,7 +33,13 @@ import {
   validarLugarEntrega, entregaDirectaRubio,
   mostrarSoloFechaPedido, mostrarSoloHoraPedido
 } from "../utils/controlPedidos.js";
-
+import {
+  facturacionPedido,
+  facturacionPedidos,
+  vincularVentaPedido,
+  aplicarEntregasFacturadas
+} from "../utils/facturacionPedidos.js";
+import {buscarVentaCredito} from "../utils/saldoCredito.js";
 import {
   guardarFotografiasPedido,
   eliminarFotografiasPedido,
@@ -835,7 +841,19 @@ export async function listarPedidos(
     const estadosPermitidos =
       Pedido.schema.path("estado").enumValues;
 
-    if (estado === "ACTIVOS") {
+    if(estado==="PENDIENTES_FACTURAR"){
+      const candidatos=(await Pedido.find({
+        estado:{$ne:"CANCELADO"},
+        "articulos.cantidadEntregada":{$gt:0}
+      }).select("articulos.productoId articulos.cantidad articulos.cantidadEntregada articulos.codigo articulos.descripcion lugarEntrega sedeOrigen estado").lean())
+        .filter(p=>(entregaDirectaRubio(p)?MONASTERIO:TIENDITA)===sede);
+      const datos=await facturacionPedidos(candidatos);
+      filtro._id={
+        $in:candidatos.filter(p=>
+          datos.get(String(p._id))?.pendientes.length
+        ).map(p=>p._id)
+      };
+    }else if(estado==="ACTIVOS"){
 
       filtro.estado = {
         $nin: ESTADOS_FINALIZADOS
@@ -1032,6 +1050,12 @@ export async function listarPedidos(
 
       ]);
 
+    const facturacion=await facturacionPedidos(
+      pedidos.filter(p=>
+        (entregaDirectaRubio(p)?MONASTERIO:TIENDITA)===sede
+      )
+    );
+
     return res.json({
 
       ok: true,
@@ -1047,10 +1071,10 @@ export async function listarPedidos(
       totalPaginas:
         Math.ceil(total / limite),
 
-      pedidos: pedidos.map(
-        pedido =>
-          pedidoParaConsulta(pedido)
-      )
+      pedidos:pedidos.map(pedido=>({
+        ...pedidoParaConsulta(pedido),
+        facturacion:facturacion.get(String(pedido._id))||null
+      }))
 
     });
 
@@ -1134,11 +1158,12 @@ export async function consultarPedido(
 
       ok: true,
 
-      pedido:
-        pedidoParaConsulta(
-          pedido,
-          true
-        ),
+      pedido:{
+        ...pedidoParaConsulta(pedido,true),
+        facturacion:(entregaDirectaRubio(pedido)?MONASTERIO:TIENDITA)===sede
+          ?await facturacionPedido(pedido)
+          :null
+      },
 
       envios: enviosPreparados
 
@@ -1255,6 +1280,25 @@ export async function modificarPedido(req, res) {
         }
         pedido.articulos = nuevosArticulos;
       }
+
+      // PROTEGER LOS DATOS COMERCIALES DE PEDIDOS FACTURADOS
+      const facturacion=await facturacionPedido(pedido,session);
+      if(facturacion.facturas.length){
+        const firmaArticulos=articulos=>articulos
+          .map(a=>`${a.productoId}:${a.cantidad}`)
+          .sort()
+          .join("|");
+
+        if(
+          String(anterior.clienteId||"")!==String(pedido.clienteId||"")||
+          anterior.cliente!==pedido.cliente||
+          anterior.lugarEntrega!==pedido.lugarEntrega||
+          firmaArticulos(anterior.articulos)!==firmaArticulos(pedido.articulos)
+        ){
+          throw fallo(409,"El pedido tiene una factura vinculada. Los cambios de cliente, lugar o cantidades requieren revisión administrativa.");
+        }
+      }
+
       // ACTUALIZAR REVISIÓN E HISTORIAL
       pedido.revision += 1;
       if (sede === MONASTERIO) {
@@ -3480,8 +3524,34 @@ export async function entregarPedidoCliente(req, res) {
           articulos: cambios
         }
       });
-      await pedido.save({ session });
-      return pedido.toObject();
+      await pedido.save({session});
+
+// VINCULAR FACTURA O APLICAR ENTREGA A FACTURAS EXISTENTES
+if(datos.factura){
+  const venta=await buscarVentaCredito(
+    Number(datos.factura),
+    sede,
+    session,
+    {obligatoria:true}
+  );
+  await vincularVentaPedido({
+    pedidoId:pedido._id,
+    venta,
+    req,
+    session
+  });
+}else{
+  await aplicarEntregasFacturadas(pedido,req,session);
+}
+
+const confirmado=datos.factura
+  ?await obtenerPedidoInterno(req.params.id,session)
+  :pedido;
+
+return {
+  ...confirmado.toObject(),
+  facturacion:await facturacionPedido(confirmado,session)
+};
     });
     const entregaCompleta = pedido.estado === "ENTREGADO";
     return res.json({
@@ -3494,6 +3564,34 @@ export async function entregarPedidoCliente(req, res) {
     });
   } catch (error) {
     return responderErrorPedido(res, error);
+  }
+}
+
+// VINCULAR FACTURA EXISTENTE A UN PEDIDO
+export async function vincularFacturaPedido(req,res){
+  try{
+    const sede=sedeOperacionPedido(req);
+    const resultado=await transaccionPedido(async session=>{
+      const venta=await buscarVentaCredito(
+        Number(req.body?.factura),
+        sede,
+        session,
+        {obligatoria:true}
+      );
+      return vincularVentaPedido({
+        pedidoId:req.params.id,
+        venta,
+        req,
+        session
+      });
+    });
+    return res.json({
+      ok:true,
+      facturacion:resultado,
+      mensaje:"Factura asociada correctamente."
+    });
+  }catch(error){
+    return responderErrorPedido(res,error);
   }
 }
 
@@ -3668,9 +3766,33 @@ export async function alertasPedidos(req, res) {
       a.numero - b.numero
     );
 
+    // PEDIDOS ENTREGADOS PENDIENTES DE FACTURACIÓN
+const pedidosEntregados=(await Pedido.find({
+  estado:{$ne:"CANCELADO"},
+  "articulos.cantidadEntregada":{$gt:0}
+}).select("numero cliente lugarEntrega sedeOrigen estado articulos.productoId articulos.cantidad articulos.cantidadEntregada articulos.codigo articulos.descripcion fechaEntregaCompleta").lean())
+  .filter(p=>(entregaDirectaRubio(p)?MONASTERIO:TIENDITA)===sede);
+
+const facturaciones=await facturacionPedidos(pedidosEntregados);
+
+const pendientesFacturacion=pedidosEntregados
+  .filter(p=>facturaciones.get(String(p._id))?.pendientes.length)
+  .map(p=>({
+    _id:p._id,
+    numero:p.numero,
+    numeroFormateado:formatoNumeroPedido(p.numero),
+    cliente:p.cliente,
+    fechaEntregaCompleta:p.fechaEntregaCompleta,
+    facturacion:facturaciones.get(String(p._id))
+  }));
+
+contadores.pendientesFacturacion=pendientesFacturacion.length;
+
     return res.json({
       ok: true,
       sede,
+      pendientesFacturacion,
+      fechaConsulta:ahora,
       fechaConsulta: ahora,
       fechaConsultaTexto: mostrarFechaPedido(ahora),
       contadores,
@@ -3696,6 +3818,11 @@ export async function cancelarPedido(req, res) {
       if (!Number.isSafeInteger(datos.version) || datos.version !== pedido.__v) {
         throw fallo(409, "El pedido fue actualizado. Consulte nuevamente.");
       }
+
+      if((await facturacionPedido(pedido,session)).facturas.length){
+        throw fallo(409,"El pedido tiene una factura vinculada. Requiere una cancelación administrativa.");
+        }
+        
       const tieneMovimientos = pedido.articulos.some(a =>
         a.cantidadPreparada > 0 ||
         a.cantidadEnviada > 0 ||

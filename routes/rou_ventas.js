@@ -22,6 +22,8 @@ import {
   soloAdministradorActividad,
   obtenerFlujoActividad
 } from "../controllers/flujoActividad.js";
+import {saldoCredito,actualizarEstadoCredito,buscarVentaCredito} from "../utils/saldoCredito.js";
+import {comprobarAcceso,exigirAdministrador,fallo,responderFallo} from "../utils/controlCaja.js";
 
 const router = express.Router();
 router.get(
@@ -185,58 +187,36 @@ router.get("/moneda/fecha/:fecha", async (req, res) => {
 });
 
 // Detalle completo de una factura POR SEDE
-router.get("/detalle/:factura", async (req, res) => {
-  try {
-    const factura = Number(req.params.factura);
-    const sede = req.query.sede || "TIENDITA";
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
-      return res.status(400).json({
-        ok: false,
-        msg: "Sede inválida"
-      });
+router.get("/detalle/:factura",async(req,res)=>{
+  try{
+    const factura=Number(req.params.factura);
+    const sede=req.query.sede||"TIENDITA";
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
+      throw fallo(400,"Sede inválida");
     }
-
-    const filtroSede = filtroPorSede(sede);
-
-    const venta = await Ventas.findOne({
-      factura,
-      ...filtroSede
-    });
-
-    if (!venta) {
-      return res.json({
-        ok: false,
-        msg: "Factura no encontrada"
-      });
+    const filtro={factura,...filtroPorSede(sede)};
+    const cabeceras=await Ventas.find(filtro).limit(2).lean();
+    if(!cabeceras.length){
+      return res.json({ok:false,msg:"Factura no encontrada"});
     }
-
-    const detalle = await Vendidos.find({
-      factura,
-      ...filtroSede
-    });
-
-    const pagos = await Moneda.find({
-      factura,
-      ...filtroSede
-    });
-
+    if(cabeceras.length!==1){
+      throw fallo(409,"La factura no tiene una cabecera única.");
+    }
+    const venta=cabeceras[0];
+    const detalle=await Vendidos.find(filtro).lean();
+    const pagos=await Moneda.find(filtro).sort({fecha:1,_id:1}).lean();
     return res.json({
-      ok: true,
+      ok:true,
       venta,
       detalle,
-      pagos
+      pagos,
+      credito:await saldoCredito(venta,null,pagos)
     });
-
-  } catch (error) {
-    console.error(
-      "Error consultando factura:",
-      error
-    );
-
-    return res.status(500).json({
-      ok: false,
-      msg: "Error consultando factura"
+  }catch(error){
+    console.error("Error consultando factura:",error);
+    return res.status(error.estado||500).json({
+      ok:false,
+      msg:error.estado?error.message:"Error consultando factura"
     });
   }
 });
@@ -533,354 +513,124 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
 });
 
 // REPORTE CRÉDITOS
-router.get("/reporte-creditos/:desde/:hasta", async (req, res) => {
-  try {
-
-    const { desde, hasta } = req.params;
-    const sede = req.query.sede || "TIENDITA";
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
-      return res.status(400).json({
-        ok: false,
-        msg: "Sede inválida"
-      });
+router.get("/reporte-creditos/:desde/:hasta",async(req,res)=>{
+  try{
+    const {desde,hasta}=req.params;
+    const sede=req.query.sede||"TIENDITA";
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
+      throw fallo(400,"Sede inválida");
     }
-
-    const filtroSede = filtroPorSede(sede);
-
-    // =====================================================
-    // RANGO DE FECHAS
-    // =====================================================
-    const fechaInicio = new Date(`${desde}T00:00:00`);
-    const fechaFin = new Date(`${hasta}T23:59:59.999`);
-
-    // =====================================================
-    // VENTAS A CRÉDITO DE ESTA SEDE
-    // =====================================================
-    const ventas = await Ventas.find({
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(desde)||
+      !/^\d{4}-\d{2}-\d{2}$/.test(hasta)||desde>hasta){
+      throw fallo(400,"Rango inválido.");
+    }
+    const fechaInicio=new Date(desde+"T00:00:00.000Z");
+    const fechaFin=new Date(hasta+"T00:00:00.000Z");
+    if(!Number.isFinite(fechaInicio.getTime())||
+      !Number.isFinite(fechaFin.getTime())||
+      fechaInicio.toISOString().slice(0,10)!==desde||
+      fechaFin.toISOString().slice(0,10)!==hasta){
+      throw fallo(400,"Fecha inválida.");
+    }
+    fechaFin.setUTCDate(fechaFin.getUTCDate()+1);
+    const filtroSede=filtroPorSede(sede);
+    const ventas=await Ventas.find({
       ...filtroSede,
-      fecha: {
-        $gte: fechaInicio,
-        $lte: fechaFin
-      },
-      estado: "CREDITO"
-    }).sort({ factura: 1 });
+      fecha:{$gte:fechaInicio,$lt:fechaFin},
+      tipoMovimiento:{$ne:"OTRO_INGRESO"},
+      estado:"CREDITO"
+    }).sort({factura:1}).lean();
 
-    const reporte = [];
-
-    // =====================================================
-    // TASA DE HOY - FECHA VENEZUELA
-    // Se usa solamente para expresar el saldo ACTUAL
-    // en pesos y bolívares.
-    // =====================================================
-    const hoy = obtenerFechaVenezuela();
-
-    const [añoHoy, mesHoy, diaHoy] = hoy
-      .split("-")
-      .map(Number);
-
-    const inicioHoy = new Date(
-      Date.UTC(añoHoy, mesHoy - 1, diaHoy, 0, 0, 0)
-    );
-
-    const finHoy = new Date(
-      Date.UTC(añoHoy, mesHoy - 1, diaHoy + 1, 0, 0, 0)
-    );
-
-    const tasaHoy = await Tasas.findOne({
-      sede,
-      fecha: {
-        $gte: inicioHoy,
-        $lt: finHoy
-      }
-    });
-
-    if (!tasaHoy) {
+    // TASA ACTUAL SOLO PARA MOSTRAR EQUIVALENCIAS DEL SALDO
+    const hoy=obtenerFechaVenezuela();
+    const inicioHoy=new Date(hoy+"T00:00:00.000Z");
+    const finHoy=new Date(inicioHoy.getTime()+86400000);
+    const tasaHoy=await Tasas.findOne({
+      ...filtroSede,
+      fecha:{$gte:inicioHoy,$lt:finHoy}
+    }).lean();
+    if(!tasaHoy||!(Number(tasaHoy.tasaP)>0)||
+      !(Number(tasaHoy.tasaD)>0)){
       return res.json({
-        ok: false,
-        msg: "No hay tasa registrada hoy"
+        ok:false,
+        msg:"No hay una tasa válida registrada hoy"
       });
     }
+    const tasaPActual=Number(tasaHoy.tasaP);
+    const tasaDActual=Number(tasaHoy.tasaD);
+    const reporte=[];
 
-    const tasaPActual = Number(tasaHoy.tasaP || 0);
-    const tasaDActual = Number(tasaHoy.tasaD || 0);
-
-    // =====================================================
-    // RECORRER VENTAS
-    // =====================================================
-    for (const venta of ventas) {
-
-      // CLIENTES SON COMPARTIDOS ENTRE LAS DOS SEDES
-      const cliente = await Cliente.findOne({
-        identificacion: venta.cliente
-      });
-
-      // ===================================================
-      // PRODUCTOS VENDIDOS
-      // ===================================================
-      const vendidos = await Vendidos.find({
-        factura: venta.factura,
+    for(const venta of ventas){
+      const cliente=await Cliente.findOne({
+        identificacion:venta.cliente
+      }).lean();
+      const vendidos=await Vendidos.find({
+        factura:venta.factura,
         ...filtroSede
-      });
+      }).lean();
+      const productos=[];
 
-      const productos = [];
-
-for (const v of vendidos) {
-  const prod = await Producto.findById(v.productoId)
-    .populate("actividadProductiva", "descripcion");
-
-  let actividad = v.actividadProductiva
-    ? await ActividadProductiva.findById(v.actividadProductiva)
-    : prod?.actividadProductiva;
-
-  productos.push({
-    codigo: prod?.codigo || "N/A",
-    descripcion: prod?.descripcion || "Producto no encontrado",
-    precioSistema: prod?.venta || 0,
-    cantidad: v.cantidad,
-    precioVenta: v.precio,
-    dscto: v.dscto,
-    total: v.total,
-    actividadProductiva: actividad ? {
-      id: String(actividad._id),
-      descripcion: actividad.descripcion
-    } : null
-  });
-}
-
-      // ===================================================
-      // MOVIMIENTOS DEL CRÉDITO
-      //
-      // Incluimos ABONOS y VUELTOS.
-      // Cada movimiento se convierte usando la tasa
-      // correspondiente a SU FECHA.
-      // ===================================================
-      const movimientos = await Moneda.find({
-        factura: venta.factura,
-        ...filtroSede,
-        operacion: {
-          $in: [
-            "ABONO DE CREDITO",
-            "VUELTOS"
-          ]
-        }
-      }).sort({ fecha: 1 });
-
-      const abonos = [];
-
-      let totalAbonadoD = 0;
-
-      // ===================================================
-      // PROCESAR MOVIMIENTOS
-      // ===================================================
-      for (const movimiento of movimientos) {
-
-        const añoMovimiento = movimiento.fecha.getUTCFullYear();
-        const mesMovimiento = movimiento.fecha.getUTCMonth();
-        const diaMovimiento = movimiento.fecha.getUTCDate();
-
-        const inicioMovimiento = new Date(
-          Date.UTC(
-            añoMovimiento,
-            mesMovimiento,
-            diaMovimiento,
-            0,
-            0,
-            0
-          )
-        );
-
-        const finMovimiento = new Date(
-          Date.UTC(
-            añoMovimiento,
-            mesMovimiento,
-            diaMovimiento + 1,
-            0,
-            0,
-            0
-          )
-        );
-
-        // Buscar tasa correspondiente al día del movimiento
-        const tasaMovimiento = await Tasas.findOne({
-          sede,
-          fecha: {
-          $gte: inicioMovimiento,
-          $lt: finMovimiento
-          }
-      });
-
-        // Si por alguna razón no existe tasa histórica,
-        // usamos la actual como respaldo para no romper
-        // completamente el reporte.
-        const tasaPMovimiento = Number(
-          tasaMovimiento?.tasaP ||
-          tasaPActual ||
-          0
-        );
-
-        const tasaDMovimiento = Number(
-          tasaMovimiento?.tasaD ||
-          tasaDActual ||
-          0
-        );
-
-        const efectivoP =
-          Number(movimiento.efectivoP || 0);
-
-        const transferenciaP =
-          Number(movimiento.transferenciaP || 0);
-
-        const efectivoBs =
-          Number(movimiento.efectivoBs || 0);
-
-        const transferenciaBs =
-          Number(movimiento.transferenciaBs || 0);
-
-        const puntoBs =
-          Number(movimiento.puntoBs || 0);
-
-        const pagomovilBs =
-          Number(movimiento.pagomovilBs || 0);
-
-        const efectivoD =
-          Number(movimiento.efectivoD || 0);
-
-        const zelle =
-          Number(movimiento.zelle || 0);
-
-        // =================================================
-        // CONVERTIR EL MOVIMIENTO A DÓLARES
-        // =================================================
-        let movimientoEnD = 0;
-
-        if (tasaPMovimiento > 0) {
-          movimientoEnD +=
-            (efectivoP + transferenciaP) /
-            tasaPMovimiento;
-        }
-
-        if (tasaDMovimiento > 0) {
-          movimientoEnD +=
-            (
-              efectivoBs +
-              transferenciaBs +
-              puntoBs +
-              pagomovilBs
-            ) / tasaDMovimiento;
-        }
-
-        movimientoEnD += efectivoD + zelle;
-
-        // =================================================
-        // LOS VUELTOS RESTAN
-        // =================================================
-        if (movimiento.operacion === "VUELTOS") {
-          movimientoEnD *= -1;
-        }
-
-        totalAbonadoD += movimientoEnD;
-
-        // Guardamos solamente los abonos para mostrarlos
-        // en la sección correspondiente del reporte.
-        if (
-          movimiento.operacion ===
-          "ABONO DE CREDITO"
-        ) {
-
-          abonos.push({
-            fecha: movimiento.fecha,
-
-            efectivoP,
-            transferenciaP,
-
-            efectivoBs,
-            transferenciaBs,
-            puntoBs,
-            pagomovilBs,
-
-            efectivoD,
-            zelle,
-
-            tasaP: tasaPMovimiento,
-            tasaD: tasaDMovimiento,
-
-            equivalenteDolares: movimientoEnD
-          });
-        }
+      for(const v of vendidos){
+        const prod=await Producto.findById(v.productoId)
+          .populate("actividadProductiva","descripcion");
+        const actividad=v.actividadProductiva
+          ?await ActividadProductiva.findById(v.actividadProductiva)
+          :prod?.actividadProductiva;
+        productos.push({
+          codigo:prod?.codigo||"N/A",
+          descripcion:prod?.descripcion||"Producto no encontrado",
+          precioSistema:prod?.venta||0,
+          cantidad:v.cantidad,
+          precioVenta:v.precio,
+          dscto:v.dscto,
+          total:v.total,
+          actividadProductiva:actividad?{
+            id:String(actividad._id),
+            descripcion:actividad.descripcion
+          }:null
+        });
       }
 
-      // ===================================================
-      // SALDO EN DÓLARES
-      // ===================================================
-      let saldoD =
-        Number(venta.total || 0) -
-        totalAbonadoD;
-
-      // Misma tolerancia que Pago/Consulta
-      const TOLERANCIA_USD = 0.25;
-
-      if (
-        saldoD >= 0 &&
-        saldoD <= TOLERANCIA_USD
-      ) {
-        saldoD = 0;
+      let credito;
+      try{
+        await buscarVentaCredito(
+          venta.factura,sede,null,{obligatoria:true}
+        );
+        credito=await saldoCredito(venta);
+      }catch(error){
+        if(!error.estado)throw error;
+        credito={
+          abonos:[],
+          verificable:false,
+          pagada:false,
+          saldoUSD:null,
+          mensaje:error.message
+        };
       }
 
-      // ===================================================
-      // CONVERTIR SALDO ACTUAL
-      // ===================================================
-      const saldoP =
-        saldoD * tasaPActual;
-
-      const saldoBs =
-        saldoD * tasaDActual;
-
-      // ===================================================
-      // AGREGAR AL REPORTE
-      // ===================================================
+      const saldoD=credito.saldoUSD;
       reporte.push({
-
         venta,
-
-        clienteNombre:
-          cliente
-            ? cliente.nombreCompleto
-            : "SIN NOMBRE",
-
+        clienteNombre:cliente?.nombreCompleto||"SIN NOMBRE",
         productos,
-
-        abonos,
-
-        totalAbonadoD,
-
-        saldo: {
-          pesos: saldoP,
-          bolivares: saldoBs,
-          dolares: saldoD
+        abonos:credito.abonos,
+        totalAbonadoD:credito.totalPagado??null,
+        creditoVerificable:credito.verificable,
+        creditoPagado:credito.pagada,
+        incidenciaCredito:credito.mensaje||"",
+        saldo:{
+          pesos:saldoD===null?null:saldoD*tasaPActual,
+          bolivares:saldoD===null?null:saldoD*tasaDActual,
+          dolares:saldoD
         }
       });
     }
-
-    // =====================================================
-    // RESPUESTA
-    // =====================================================
-    return res.json({
-      ok: true,
-      sede,
-      reporte
-    });
-
-  } catch (error) {
-
-    console.log(
-      "ERROR REPORTE CREDITOS:",
-      error
-    );
-
-    return res.status(500).json({
-      ok: false,
-      msg: "Error generando reporte de créditos"
+    return res.json({ok:true,sede,reporte});
+  }catch(error){
+    console.error("ERROR REPORTE CREDITOS:",error);
+    return res.status(error.estado||500).json({
+      ok:false,
+      msg:error.estado?error.message:"Error generando reporte de créditos"
     });
   }
 });
@@ -1503,26 +1253,115 @@ router.get("/reporte-categoria", async (req, res) => {
   }
 });
 
-router.put("/cambiar-estado/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { estado } = req.body;
-
-    const venta = await Ventas.findByIdAndUpdate(
-      id,
-      { estado },
-      { new: true }
-    ).session(req.cajaMongo);
-
+// CAMBIAR ESTADO SEGÚN EL SALDO REAL
+router.put("/cambiar-estado/:id",async(req,res)=>{
+  try{
+    const venta=await Ventas.findById(req.params.id)
+      .session(req.cajaMongo).lean();
+    if(!venta){
+      throw fallo(404,"Factura no encontrada.");
+    }
+    const credito=await saldoCredito(venta,req.cajaMongo);
+    if(!credito.esCredito||!credito.verificable){
+      throw fallo(409,"No se pudo verificar el crédito.");
+    }
+    const objetivo=credito.pagada?"CONTADO":"CREDITO";
+    if(req.body.estado!==objetivo){
+      throw fallo(409,"El estado solicitado no coincide con el saldo real.");
+    }
+    const resultado=await actualizarEstadoCredito(
+      venta,req.cajaMongo,{
+        usuarioId:req.usuarioCaja?._id
+      }
+    );
+    if(resultado.revisionInventario){
+      throw fallo(409,"La factura tiene movimientos anteriores que requieren revisión de inventario.");
+    }
     return res.json({
-      ok: true,
-      venta
+      ok:true,
+      credito:resultado,
+      venta:await Ventas.findById(venta._id).session(req.cajaMongo)
     });
-  } catch {
-    return res.status(500).json({
-      ok: false,
-      msg: "Error actualizando estado"
+  }catch(error){
+    return responderFallo(res,error);
+  }
+});
+
+// REGULARIZAR CRÉDITOS ANTERIORES YA PAGADOS
+router.post("/regularizar-creditos",async(req,res)=>{
+  try{
+    exigirAdministrador(req);
+    const {sede,desde,hasta}=req.body||{};
+    comprobarAcceso(req,sede);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(desde||"")||
+      !/^\d{4}-\d{2}-\d{2}$/.test(hasta||"")||desde>hasta){
+      throw fallo(400,"Rango inválido.");
+    }
+    const inicio=new Date(desde+"T00:00:00.000Z");
+    const fin=new Date(hasta+"T00:00:00.000Z");
+    if(!Number.isFinite(inicio.getTime())||
+      !Number.isFinite(fin.getTime())||
+      inicio.toISOString().slice(0,10)!==desde||
+      fin.toISOString().slice(0,10)!==hasta){
+      throw fallo(400,"Fecha inválida.");
+    }
+    fin.setUTCDate(fin.getUTCDate()+1);
+    const session=req.cajaMongo;
+    const ventas=await Ventas.find({
+      ...filtroPorSede(sede),
+      estado:"CREDITO",
+      tipoMovimiento:{$ne:"OTRO_INGRESO"},
+      fecha:{$gte:inicio,$lt:fin}
+    }).session(session).lean();
+
+    if(ventas.length>150){
+      throw fallo(400,"Seleccione un período con hasta 150 créditos.");
+    }
+    const corregidas=[],revision=[];
+
+    for(const venta of ventas){
+      try{
+        await buscarVentaCredito(
+          venta.factura,sede,session,{obligatoria:true}
+        );
+      }catch(error){
+        if(!error.estado)throw error;
+        revision.push({
+          factura:venta.factura,
+          motivo:error.message
+        });
+        continue;
+      }
+
+      const c=await saldoCredito(venta,session);
+      if(!c.verificable){
+        revision.push({
+          factura:venta.factura,
+          motivo:c.mensaje
+        });
+        continue;
+      }
+      if(!c.pagada)continue;
+
+      const r=await actualizarEstadoCredito(venta,session,{
+        usuarioId:req.usuarioCaja?._id
+      });
+      if(r.revisionInventario){
+        revision.push({
+          factura:venta.factura,
+          motivo:"Inventario anterior por revisar"
+        });
+      }else{
+        corregidas.push(venta.factura);
+      }
+    }
+    return res.json({
+      ok:true,
+      corregidas,
+      revision
     });
+  }catch(error){
+    return responderFallo(res,error);
   }
 });
 
