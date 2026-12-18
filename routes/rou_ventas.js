@@ -24,6 +24,8 @@ import {
 } from "../controllers/flujoActividad.js";
 import {saldoCredito,actualizarEstadoCredito,buscarVentaCredito} from "../utils/saldoCredito.js";
 import {comprobarAcceso,exigirAdministrador,fallo,responderFallo} from "../utils/controlCaja.js";
+import {autenticar} from "../utils/controlCaja.js";
+import {consultarFacturasCliente} from "../controllers/consultaFacturasCliente.js";
 
 const router = express.Router();
 router.get(
@@ -1364,6 +1366,15 @@ router.post("/regularizar-creditos",async(req,res)=>{
     return responderFallo(res,error);
   }
 });
+
+// =========================================================
+// CONSULTAR FACTURAS POR CLIENTE Y PEDIDO
+// =========================================================
+router.get(
+  "/por-cliente",
+  autenticar,
+  consultarFacturasCliente
+);
 
 // Buscar venta por número de factura
 // Buscar venta/productos por número de factura POR SEDE
