@@ -65,6 +65,9 @@ export async function facturacionPedido(p,session){
 // =========================================================
 // RESUMEN DE FACTURACIÓN DEL PEDIDO
 // =========================================================
+// =========================================================
+// RESUMEN DE FACTURACIÓN DEL PEDIDO
+// =========================================================
 function resumenFacturacion(p,vinculos,porVenta){
   const {solicitado,entregado}=cantidadesPedido(p);
   const facturado=new Map();
@@ -75,29 +78,33 @@ function resumenFacturacion(p,vinculos,porVenta){
     }
   }
 
-  const pendientes=[];
-  let faltaEntregaFacturada=false;
-  let faltaFacturar=false;
+  const pendientes=[],pendientesFacturar=[];
+  let faltaEntregaFacturada=false,faltaFacturar=false;
 
   for(const [productoId,total] of solicitado){
     const porFacturar=cantidad(total-(facturado.get(productoId)||0));
-    const sinFactura=cantidad(
-      Math.max(0,(entregado.get(productoId)||0)-(facturado.get(productoId)||0))
-    );
+    const sinFactura=cantidad(Math.max(0,
+      (entregado.get(productoId)||0)-(facturado.get(productoId)||0)
+    ));
 
-    if(porFacturar>0)faltaFacturar=true;
+    const articulo=p.articulos.find(a=>id(a.productoId)===productoId);
+    const datos={
+      productoId,
+      codigo:articulo?.codigo,
+      descripcion:articulo?.descripcion
+    };
+
+    if(porFacturar>0){
+      faltaFacturar=true;
+      pendientesFacturar.push({...datos,cantidad:porFacturar});
+    }
 
     if((facturado.get(productoId)||0)>(entregado.get(productoId)||0)){
       faltaEntregaFacturada=true;
     }
 
     if(sinFactura>0){
-      pendientes.push({
-        productoId,
-        cantidad:sinFactura,
-        codigo:p.articulos.find(a=>id(a.productoId)===productoId)?.codigo,
-        descripcion:p.articulos.find(a=>id(a.productoId)===productoId)?.descripcion
-      });
+      pendientes.push({...datos,cantidad:sinFactura});
     }
   }
 
@@ -117,7 +124,7 @@ function resumenFacturacion(p,vinculos,porVenta){
     faltaFacturar?"FACTURADO_PARCIAL":
     faltaEntregaFacturada?"PAGADO_PENDIENTE_ENTREGA":"PAGADO";
 
-  return {estado,pendientes,faltaFacturar,facturas};
+  return {estado,pendientes,pendientesFacturar,faltaFacturar,facturas};
 }
 
 // =========================================================
@@ -272,28 +279,67 @@ export async function aplicarEntregasFacturadas(p,req,session){
 // =========================================================
 // DISTRIBUIR UNA FACTURA ENTRE VARIOS PEDIDOS
 // =========================================================
-export function distribuirFacturaPedido(vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva=false){
-  const usadoPedido=new Map(),usadoFactura=new Map(),porRenglon=new Map(vendidos.map(l=>[id(l._id),l]));
-  for(const v of anteriores)for(const l of v.lineas||[]){
-    if(!Number.isFinite(l.cantidad)||l.cantidad<=0)throw fallo(409,"Cantidad vinculada inválida.");
-    agregar(usadoPedido,id(l.productoId),l.cantidad);
-  }
-  for(const v of otrosVinculos)for(const l of v.lineas||[]){
-    const original=porRenglon.get(id(l.vendidoId));
-    if(!original||id(original.productoId)!==id(l.productoId)||!Number.isFinite(l.cantidad)||l.cantidad<=0){
-      throw fallo(409,"Una vinculación existente no coincide con la factura.");
+// =========================================================
+// DISTRIBUIR LA FACTURA SIN SUPERAR LOS SALDOS DE CADA PARTE
+// =========================================================
+export function distribuirFacturaPedido(
+  vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva=false
+){
+  const usadoPedido=new Map();
+  const usadoFactura=new Map();
+  const porRenglon=new Map(vendidos.map(l=>[id(l._id),l]));
+
+  for(const v of anteriores){
+    for(const l of v.lineas||[]){
+      if(!Number.isFinite(l.cantidad)||l.cantidad<=0){
+        throw fallo(409,"Cantidad vinculada inválida.");
+      }
+      agregar(usadoPedido,id(l.productoId),l.cantidad);
     }
-    agregar(usadoFactura,id(l.vendidoId),l.cantidad);
   }
+
+  for(const v of otrosVinculos){
+    for(const l of v.lineas||[]){
+      const original=porRenglon.get(id(l.vendidoId));
+
+      if(!original||id(original.productoId)!==id(l.productoId)||
+        !Number.isFinite(l.cantidad)||l.cantidad<=0){
+        throw fallo(409,"Una vinculación existente no coincide con la factura.");
+      }
+
+      agregar(usadoFactura,id(l.vendidoId),l.cantidad);
+    }
+  }
+
   const lineas=[],restantes=[];
+
   for(const l of vendidos){
-    const k=id(l.productoId),r=id(l._id),total=cantidad(l.cantidad);
+    const k=id(l.productoId);
+    const r=id(l._id);
+    const total=cantidad(l.cantidad);
     const disponible=cantidad(total-(usadoFactura.get(r)||0));
-    if(!Number.isFinite(total)||total<=0||disponible<0)throw fallo(409,"La factura tiene cantidades inconsistentes.");
-    const max=(nueva?entregado:solicitado).get(k)||0;
+
+    if(!Number.isFinite(total)||total<=0||disponible<0){
+      throw fallo(409,"La factura tiene cantidades inconsistentes.");
+    }
+
+    // PERMITIR FACTURACIÓN ANTES DE LA ENTREGA
+    if(nueva&&l.descuentaInventario!==false){
+      throw fallo(409,
+        "La nueva factura del pedido no debe descontar inventario anticipadamente."
+      );
+    }
+
+    const max=solicitado.get(k)||0;
     const pendiente=cantidad(Math.max(0,max-(usadoPedido.get(k)||0)));
     const n=cantidad(Math.min(disponible,pendiente));
-    if(nueva&&n!==total)throw fallo(409,"La nueva factura contiene cantidades que no corresponden a la entrega.");
+
+    if(nueva&&n!==total){
+      throw fallo(409,
+        "La nueva factura contiene productos o cantidades que exceden lo pendiente de facturar del pedido."
+      );
+    }
+
     if(n>0){
       agregar(usadoPedido,k,n);
       lineas.push({
@@ -303,13 +349,22 @@ export function distribuirFacturaPedido(vendidos,solicitado,entregado,anteriores
         descontado:l.descuentaInventario!==false
       });
     }
-    if(disponible>n)restantes.push({
-      vendidoId:l._id,
-      productoId:l.productoId,
-      cantidad:cantidad(disponible-n)
-    });
+
+    if(disponible>n){
+      restantes.push({
+        vendidoId:l._id,
+        productoId:l.productoId,
+        cantidad:cantidad(disponible-n)
+      });
+    }
   }
-  if(!lineas.length)throw fallo(409,"La factura no tiene productos disponibles que correspondan a este pedido.");
+
+  if(!lineas.length){
+    throw fallo(409,
+      "La factura no tiene productos disponibles que correspondan a este pedido."
+    );
+  }
+
   return {lineas,restantes};
 }
 
