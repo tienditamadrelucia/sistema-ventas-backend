@@ -1023,101 +1023,67 @@ async function auditarDocumento(
     );
 }
 
-export async function revisarDocumento(
-  req,
-  session
-) {
+// =========================================================
+// REVISIÓN ADMINISTRATIVA DEL DOCUMENTO
+// =========================================================
+export async function revisarDocumento(req,session){
   exigirAdministrador(req);
+  const accion=req.body?.accion;
+  const observacion=texto(req.body?.observacion);
 
-  const accion = req.body?.accion;
-
-  if (
-    !["VERIFICAR", "REABRIR"].includes(accion)
-  ) {
-    throw fallo(
-      400,
-      "Seleccione una acción de revisión válida."
-    );
+  if(!["VERIFICAR","REABRIR"].includes(accion)){
+    throw fallo(400,"Seleccione una acción de revisión válida.");
   }
 
-  const observacion = texto(
-    req.body?.observacion
-  );
-
-  if (
-    accion === "REABRIR" &&
-    !observacion
-  ) {
-    throw fallo(
-      400,
-      "Indique el motivo para reabrir el documento."
-    );
+  if(accion==="REABRIR"&&!observacion){
+    throw fallo(400,"Indique el motivo para reabrir el documento.");
   }
 
-  const documento =
-    await cargarDocumentoParaCambiar(
-      req,
-      session
-    );
-
-  const autorizacionDuplicidad=eliminar?null:await comprobarDuplicidadManual(req,session,{
-    tipo:documento.tipo,
-    sede:documento.sede,
-    fecha:documento.fecha,
-    motivo:documento.motivo,
-    documento,
-    accion:"MODIFICAR_CANTIDAD",
-    filas:[{
-      productoId:producto._id,
-      descripcion:producto.descripcion,
-      cantidad,
-      cantidadAnterior:detalle.cantidad,
-      entradaId:detalle.entradaId
-    }]
-  });
+  const documento=await cargarDocumentoParaCambiar(req,session);
   const antes=documento.toObject();
 
-  if (accion === "VERIFICAR") {
-    if (documento.estado !== "PENDIENTE") {
-      throw fallo(
-        409,
-        "Este documento ya está verificado. " +
-        "Actualice el listado."
-      );
+  // =========================================================
+  // VERIFICAR DOCUMENTO
+  // =========================================================
+  if(accion==="VERIFICAR"){
+    if(documento.estado!=="PENDIENTE"){
+      throw fallo(409,"Este documento ya está verificado. Actualice el listado.");
     }
 
-    await comprobarArticulosDocumento(
-      documento,
-      session
-    );
+    await comprobarArticulosDocumento(documento,session);
 
-    documento.estado = "VERIFICADO";
-    documento.verificadoPor =
-      req.usuarioCaja._id;
-    documento.fechaVerificacion = new Date();
-  } else {
-    if (documento.estado !== "VERIFICADO") {
-      throw fallo(
-        409,
-        "Este documento ya está pendiente " +
-        "de revisión. Actualice el listado."
-      );
+    documento.estado="VERIFICADO";
+    documento.verificadoPor=req.usuarioCaja._id;
+    documento.fechaVerificacion=new Date();
+
+  // =========================================================
+  // REABRIR DOCUMENTO
+  // =========================================================
+  }else{
+    if(documento.estado!=="VERIFICADO"){
+      throw fallo(409,"Este documento ya está pendiente de revisión. Actualice el listado.");
     }
 
-    documento.estado = "PENDIENTE";
-    documento.verificadoPor = null;
-    documento.fechaVerificacion = null;
+    documento.estado="PENDIENTE";
+    documento.verificadoPor=null;
+    documento.fechaVerificacion=null;
   }
 
+  // =========================================================
+  // REGISTRAR HISTORIAL DE REVISIÓN
+  // =========================================================
   documento.historialRevision.push({
     accion,
-    usuarioId: req.usuarioCaja._id,
-    fecha: new Date(),
+    usuarioId:req.usuarioCaja._id,
+    fecha:new Date(),
     observacion
   });
 
-  await documento.save({ session });
+  await documento.save({session});
 
+  // =========================================================
+  // AUDITORÍA
+  // =========================================================
   await auditarDocumento(
     req,
     session,
@@ -1126,23 +1092,18 @@ export async function revisarDocumento(
     documento.toObject()
   );
 
+  // =========================================================
+  // RESPUESTA
+  // =========================================================
   return {
-    ok: true,
-    id: String(documento._id),
-    referencia: documento.referencia,
-    estado: documento.estado,
-    version: documento.__v,
-
-    mensaje: accion === "VERIFICAR"
-      ? (
-          "Documento verificado. Queda bloqueado " +
-          "para modificaciones y eliminación."
-        )
-      : (
-          "Documento reabierto. Queda pendiente " +
-          "de revisión. Los cierres de caja " +
-          "y de mes siguen vigentes."
-        )
+    ok:true,
+    id:String(documento._id),
+    referencia:documento.referencia,
+    estado:documento.estado,
+    version:documento.__v,
+    mensaje:accion==="VERIFICAR"
+      ?"Documento verificado. Queda bloqueado para modificaciones y eliminación."
+      :"Documento reabierto. Queda pendiente de revisión. Los cierres de caja y de mes siguen vigentes."
   };
 }
 
