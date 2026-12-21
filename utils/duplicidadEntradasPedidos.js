@@ -3,6 +3,7 @@ import DocumentoInventario from "../models/DocumentoInventario.js";
 import {fallo} from "./controlCaja.js";
 
 const MOTIVO="PRODUCCIÓN DEL MONASTERIO";
+const MOTIVOS_MANUALES=[MOTIVO,"REPOSICIÓN"];
 const SEDE="TIENDITA";
 
 function rangoFecha(fecha){
@@ -23,15 +24,18 @@ function cantidadIgual(a,b){
   return Math.abs(Number(a)-Number(b))<=0.0000001;
 }
 
+// =========================================================
 // BUSCAR POSIBLES DUPLICIDADES
+// =========================================================
 export async function buscarDuplicidadEntradaPedido({
   sede,fecha,productoId,cantidad,motivo=MOTIVO,
   origen,excluirEntradaId,session
 }){
-  if(sede!==SEDE||motivo!==MOTIVO)return [];
+  if(sede!==SEDE||!MOTIVOS_MANUALES.includes(motivo))return [];
   if(!["MANUAL","PEDIDO"].includes(origen)){
     throw fallo(400,"Origen de entrada inválido.");
   }
+  if(origen==="PEDIDO"&&motivo!==MOTIVO)return [];
   if(!productoId||!Number.isFinite(cantidad)||cantidad<=0){
     throw fallo(400,"Producto o cantidad inválidos.");
   }
@@ -39,7 +43,7 @@ export async function buscarDuplicidadEntradaPedido({
     sede:SEDE,
     fecha:rangoFecha(fecha),
     productoId,
-    observacion:MOTIVO,
+    observacion:origen==="PEDIDO"?{$in:MOTIVOS_MANUALES}:MOTIVO,
     gastoId:null,
     loteId:null,
     produccionId:null,
@@ -60,7 +64,7 @@ export async function buscarDuplicidadEntradaPedido({
     filtro.articuloPedidoId={$type:"objectId"};
   }
   const entradas=await Entrada.find(filtro)
-    .select("_id fecha codigo productoId cantidad cierre pedidoId despachoPedidoId articuloPedidoId numeroPedido numeroDespachoPedido")
+    .select("_id fecha codigo productoId cantidad observacion cierre pedidoId despachoPedidoId articuloPedidoId numeroPedido numeroDespachoPedido")
     .sort({createdAt:1,_id:1})
     .session(session||null).lean();
   if(!entradas.length)return [];
@@ -94,6 +98,7 @@ export async function buscarDuplicidadEntradaPedido({
       fecha:entrada.fecha,
       productoId:String(entrada.productoId),
       codigo:entrada.codigo,
+      motivoEntrada:entrada.observacion,
       cantidadRegistrada:entrada.cantidad,
       cantidadSolicitada:cantidad,
       coincideCantidad:coincide,
@@ -103,12 +108,14 @@ export async function buscarDuplicidadEntradaPedido({
       despachoPedidoId:entrada.despachoPedidoId?String(entrada.despachoPedidoId):null,
       cerrada,
       verificada,
-      candidataVinculacion:origen==="PEDIDO"&&coincide&&!cerrada&&!verificada&&documento?.estado==="PENDIENTE"
+      candidataVinculacion:origen==="PEDIDO"&&entrada.observacion===MOTIVO&&coincide&&!cerrada&&!verificada&&documento?.estado==="PENDIENTE"
     };
   });
 }
 
+// =========================================================
 // GENERAR ADVERTENCIA DE DUPLICIDAD
+// =========================================================
 export function advertirDuplicidadEntradaPedido(coincidencias){
   if(!coincidencias.length)return;
   const error=fallo(409,
@@ -119,7 +126,9 @@ export function advertirDuplicidadEntradaPedido(coincidencias){
   throw error;
 }
 
+// =========================================================
 // COMPROBAR AUTORIZACIÓN ADMINISTRATIVA
+// =========================================================
 export function autorizarDuplicidadEntradaPedido(req,autorizacion){
   if(req.usuarioCaja?.rol!=="ADMINISTRADOR"){
     throw fallo(403,"Solamente la administradora puede autorizar esta operación.");

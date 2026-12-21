@@ -438,7 +438,7 @@ async function existenciaDocumento(
 
 // CONTROL DE ENTRADAS MANUALES QUE PUEDEN REPETIR PEDIDOS
 async function comprobarDuplicidadManual(req,session,{tipo,sede,fecha,motivo,documento=null,accion,filas}){
-  if(tipo!=="ENTRADA"||sede!=="TIENDITA"||motivo!=="PRODUCCIÓN DEL MONASTERIO")return null;
+  if(tipo!=="ENTRADA"||sede!=="TIENDITA"||!["PRODUCCIÓN DEL MONASTERIO","REPOSICIÓN"].includes(motivo))return null;
   const autorizacion=req.body?.autorizacionDuplicidad;
   if(autorizacion!==undefined&&!esAdministrador(req)){
     throw fallo(403,"Solamente la administradora puede autorizar una posible duplicidad.");
@@ -1548,13 +1548,31 @@ async function cambiarArticulo(
   }
 
   // Coordinar operaciones sobre el mismo producto.
-  await Producto.updateOne(
-    { _id: producto._id },
-    { $inc: { __v: 1 } },
-    { session }
-  );
+await Producto.updateOne(
+  {_id:producto._id},
+  {$inc:{__v:1}},
+  {session}
+);
 
-  const antes = documento.toObject();
+// Revisar aumentos manuales antes de modificar el movimiento.
+const autorizacionDuplicidad=!eliminar&&documento.tipo==="ENTRADA"&&cantidad>detalle.cantidad
+  ?await comprobarDuplicidadManual(req,session,{
+    tipo:documento.tipo,
+    sede:documento.sede,
+    fecha:documento.fecha,
+    motivo:documento.motivo,
+    documento,
+    accion:"MODIFICAR_CANTIDAD",
+    filas:[{
+      productoId:detalle.productoId,
+      descripcion:producto.descripcion,
+      cantidad,
+      cantidadAnterior:detalle.cantidad,
+      entradaId:detalle.entradaId
+    }]
+  }):null;
+
+const antes=documento.toObject();
 
   const Modelo = documento.tipo === "ENTRADA"
     ? Entrada
