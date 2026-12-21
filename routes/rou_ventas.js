@@ -483,6 +483,40 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
       });
     }
 
+    // PEDIDOS ASOCIADOS A LAS FACTURAS DEL REPORTE
+const idsVentas=reporte.map(item=>item.venta._id);
+const pedidosPorVenta=new Map();
+
+if(idsVentas.length){
+  const vinculos=await Ventas.db.db.collection("vinculosPedidosVentas").aggregate([
+    {$match:{$or:[
+      {ventaId:{$in:idsVentas}},
+      {_id:{$in:idsVentas}}
+    ]}},
+    {$project:{ventaId:{$ifNull:["$ventaId","$_id"]},pedidoId:1}},
+    {$match:{ventaId:{$in:idsVentas}}},
+    {$lookup:{
+      from:"pedidos",
+      localField:"pedidoId",
+      foreignField:"_id",
+      as:"pedido"
+    }},
+    {$unwind:"$pedido"},
+    {$project:{_id:0,ventaId:1,numero:"$pedido.numero"}}
+  ]).toArray();
+
+  for(const v of vinculos){
+    if(v.numero==null)continue;
+    const clave=String(v.ventaId);
+    if(!pedidosPorVenta.has(clave))pedidosPorVenta.set(clave,new Set());
+    pedidosPorVenta.get(clave).add("PED-"+String(v.numero).padStart(6,"0"));
+  }
+}
+
+for(const item of reporte){
+  item.pedidos=[...(pedidosPorVenta.get(String(item.venta._id))||[])].sort();
+}
+
     // 4. COMPROBAR QUE EL DÍA NO CAMBIÓ
     if (
       revisionInicial !== null &&
