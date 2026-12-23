@@ -3805,63 +3805,87 @@ contadores.pendientesFacturacion=pendientesFacturacion.length;
 // =============================================
 // CANCELAR PEDIDO
 // =============================================
-export async function cancelarPedido(req, res) {
-  try {
-    const sede = sedeOperacionPedido(req);
-    const responsable = responsablePedido(req, sede);
-    const datos = req.body || {};
-    const motivo = textoPedido(datos.motivo, 2000, true);
-    const pedido = await transaccionPedido(async session => {
-      const pedido = await obtenerPedidoInterno(req.params.id, session);
-      comprobarOrigenPedido(pedido, sede);
-      comprobarPedidoActivo(pedido);
-      if (!Number.isSafeInteger(datos.version) || datos.version !== pedido.__v) {
-        throw fallo(409, "El pedido fue actualizado. Consulte nuevamente.");
-      }
 
+export async function cancelarPedido(req,res){
+  try{
+    const sede=sedeOperacionPedido(req);
+    const responsable=responsablePedido(req,sede);
+    const datos=req.body||{};
+    const motivo=textoPedido(datos.motivo,2000,true);
+    const pedido=await transaccionPedido(async session=>{
+      const pedido=await obtenerPedidoInterno(req.params.id,session);
+      comprobarOrigenPedido(pedido,sede);
+      comprobarPedidoActivo(pedido);
+      if(!Number.isSafeInteger(datos.version)||datos.version!==pedido.__v){
+        throw fallo(409,"El pedido fue actualizado. Consulte nuevamente.");
+      }
+      // VERIFICAR FACTURACIÓN
       if((await facturacionPedido(pedido,session)).facturas.length){
-        throw fallo(409,"El pedido tiene una factura vinculada. Requiere una cancelación administrativa.");
+        throw fallo(409,"El pedido tiene una factura vinculada. Requiere una cancelación administrativa de la venta.");
+      }
+      // IMPEDIR CANCELACIÓN DE PEDIDOS ENTREGADOS
+      if(pedido.articulos.some(a=>a.cantidadEntregada>0)){
+        throw fallo(409,"El pedido tiene artículos entregados al cliente. No se puede cancelar.");
+      }
+      // CANCELACIÓN ESPECIAL DE PEDIDOS RECIBIDOS
+      const recibidoCompleto=
+        sede==="TIENDITA"&&
+        pedido.estado==="RECIBIDO_COMPLETAMENTE"&&
+        pedido.articulos.length>0&&
+        pedido.articulos.every(a=>
+          a.cantidad>0&&
+          a.cantidadRecibida>=a.cantidad&&
+          a.cantidadEnviada===a.cantidadRecibida
+        );
+      if(recibidoCompleto){
+        if(req.usuarioCaja?.rol!=="ADMINISTRADOR"){
+          throw fallo(403,"Solo el administrador puede cancelar un pedido recibido completamente.");
         }
-        
-      const tieneMovimientos = pedido.articulos.some(a =>
-        a.cantidadPreparada > 0 ||
-        a.cantidadEnviada > 0 ||
-        a.cantidadRecibida > 0 ||
-        a.cantidadEntregada > 0
-      );
-      if (tieneMovimientos || pedido.fechaInicioElaboracion) {
-        throw fallo(409, "El pedido ya inició su elaboración o tiene movimientos. Requiere una cancelación especial.");
+      }else{
+        // CONSERVAR RESTRICCIONES DE CANCELACIÓN NORMAL
+        const tieneMovimientos=pedido.articulos.some(a=>
+          a.cantidadPreparada>0||
+          a.cantidadEnviada>0||
+          a.cantidadRecibida>0||
+          a.cantidadEntregada>0
+        );
+        if(tieneMovimientos||pedido.fechaInicioElaboracion){
+          throw fallo(409,"El pedido ya inició su elaboración o tiene movimientos. Requiere una cancelación especial.");
+        }
+        const tieneEnvios=await EnvioPedido.exists({
+          pedidoId:pedido._id,
+          estado:{$ne:"CANCELADO"}
+        }).session(session);
+        if(tieneEnvios){
+          throw fallo(409,"El pedido tiene despachos registrados.");
+        }
       }
-      const tieneEnvios = await EnvioPedido.exists({
-        pedidoId: pedido._id,
-        estado: { $ne: "CANCELADO" }
-      }).session(session);
-      if (tieneEnvios) {
-        throw fallo(409, "El pedido tiene despachos registrados.");
-      }
-      const estadoAnterior = pedido.estado;
-      pedido.estado = "CANCELADO";
-      pedido.fechaCancelacion = new Date();
-      pedido.motivoCancelacion = motivo;
-      pedido.modificacionPendiente = false;
-      registrarHistorialPedido(pedido, {
-        accion: "CANCELACION_PEDIDO",
+      // REGISTRAR CANCELACIÓN SIN ALTERAR INVENTARIO
+      const estadoAnterior=pedido.estado;
+      pedido.estado="CANCELADO";
+      pedido.fechaCancelacion=new Date();
+      pedido.motivoCancelacion=motivo;
+      pedido.modificacionPendiente=false;
+      registrarHistorialPedido(pedido,{
+        accion:recibidoCompleto?"CANCELACION_ADMINISTRATIVA_PEDIDO":"CANCELACION_PEDIDO",
         sede,
         responsable,
         estadoAnterior,
-        estadoNuevo: "CANCELADO",
-        observaciones: motivo
+        estadoNuevo:"CANCELADO",
+        observaciones:recibidoCompleto
+          ?`${motivo}. Mercancía recibida conservada en el inventario de Tiendita.`
+          :motivo
       });
-      await pedido.save({ session });
+      await pedido.save({session});
       return pedido.toObject();
     });
     return res.json({
-      ok: true,
-      mensaje: "Pedido cancelado correctamente.",
-      pedido: pedidoParaConsulta(pedido, true)
+      ok:true,
+      mensaje:"Pedido cancelado correctamente.",
+      pedido:pedidoParaConsulta(pedido,true)
     });
-  } catch (error) {
-    return responderErrorPedido(res, error);
+  }catch(error){
+    return responderErrorPedido(res,error);
   }
 }
 
