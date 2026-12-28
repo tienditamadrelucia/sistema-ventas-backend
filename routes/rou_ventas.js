@@ -285,6 +285,7 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
             pagomovilBs: 0,
             efectivoD: 0,
             zelle: 0,
+            paypal: 0,
             binanceUSDT: 0,
             vueltoP: 0,
             vueltoBs: 0,
@@ -325,6 +326,9 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
         info.totales.zelle +=
           Number(mov.zelle || 0);
 
+        info.totales.paypal +=
+          Number(mov.paypal || 0);
+
         info.totales.binanceUSDT +=
           Number(mov.binanceUSDT || 0);
         }
@@ -353,6 +357,7 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
       totalPagomovilBs: 0,
       totalEfectivoD: 0,
       totalZelle: 0,
+      totalPaypal: 0,
       totalBinanceUSDT: 0,
       totalVueltoP: 0,
       totalVueltoBs: 0,
@@ -460,6 +465,9 @@ router.get("/reporte/:desde/:hasta", async (req, res) => {
 
       totalesGlobales.totalZelle +=
         t.zelle;
+
+      totalesGlobales.totalPaypal +=
+        t.paypal;
       
       totalesGlobales.totalBinanceUSDT +=
         t.binanceUSDT;
@@ -717,6 +725,7 @@ router.get("/resumen", async (req, res) => {
 
       resumenPorDia[fecha].dolares +=
         Number(mov.efectivoD || 0) +
+        Number(mov.paypal || 0) +
         Number(mov.zelle || 0);
 
       resumenPorDia[fecha].bolivares +=
@@ -1187,7 +1196,8 @@ router.get("/reporte-categoria", async (req, res) => {
 
       pagosPorFactura[f].D +=
         (mov.efectivoD || 0) +
-        (mov.zelle || 0);
+        (mov.zelle || 0) +
+        (mov.paypal || 0);
     }
 
     // ============================================

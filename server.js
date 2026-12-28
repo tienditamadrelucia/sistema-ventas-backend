@@ -46,6 +46,7 @@ import {
 import documentosInventarioRoutes from "./routes/documentosInventario.js";
 import cierreInventarioRoutes from "./routes/cierreInventario.js";
 import pedidosRoutes from "./routes/rou_pedidos.js";
+import conciliacionBancariaRoutes from "./routes/rou_conciliacionBancaria.js";
 
 const app = express();
 const TIEMPO_INACTIVIDAD = 30 * 60 * 1000;
@@ -73,7 +74,15 @@ app.use(cors({
      res.sendStatus(200);
    });
 
-app.use(express.json());
+// CONTROL DEL TAMAÑO DE SOLICITUDES JSON
+const jsonGeneral=express.json();
+
+app.use((req,res,next)=>{
+  if(/^\/api\/conciliacion-bancaria(?:\/|$)/i.test(req.path)){
+    return next();
+  }
+  return jsonGeneral(req,res,next);
+});
 
 
 // ⭐ 1. PRUEBA PARA SABER SI EXPRESS ESTÁ VIVO
@@ -193,7 +202,8 @@ app.use((req, res, next) => {
     app.use("/api/facturas", reservaRoutes);
     app.use("/api/gastos", gastos);
     app.use("/api/ingresos", ingresos);
-    app.use("/api/caja", caja);    
+    app.use("/api/caja", caja);  
+    app.use("/api/conciliacion-bancaria", conciliacionBancariaRoutes); 
     app.use("/api/tipogastos", TipoGastos);
     app.use("/api/tipoingresos", TipoIngresos);
     app.use("/admin", adminRoutes);

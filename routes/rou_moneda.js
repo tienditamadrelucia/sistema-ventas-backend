@@ -1,5 +1,5 @@
 import express from "express";
-import Moneda from "../models/dbMoneda.js";
+import Moneda,{normalizarPagoPaypal} from "../models/dbMoneda.js";
 import {
   buscarVentaCredito,
   saldoCredito,
@@ -69,6 +69,7 @@ router.post("/",async(req,res)=>{
       }
     }
 
+    nuevo.set(normalizarPagoPaypal(nuevo));
     await validarBinance(nuevo,session);
     await nuevo.save({session});
 
@@ -216,6 +217,7 @@ router.get("/referencia/:ref",async(req,res)=>{
         {"referencia-TBs":ref},
         {"referencia-PMBs":ref},
         {"referencia-Z":ref},
+        {referenciaPaypal:ref},
         {referenciaBinance:ref}
       ]
     }).session(req.cajaMongo);
@@ -237,7 +239,8 @@ router.get("/banco/:nombre",async(req,res)=>{
         {"banco-P":banco},
         {"banco-TBs":banco},
         {"banco-PMBs":banco},
-        {"banco-Z":banco}
+        {"banco-Z":banco},
+          ...(banco==="PAYPAL"?[{paypal:{$gt:0}}]:[])
       ]
     }).session(req.cajaMongo);
     return res.json({ok:true,lista});
@@ -311,9 +314,14 @@ router.put("/:id",async(req,res)=>{
       original._id
     );
 
+    const paypalNormalizado=normalizarPagoPaypal({
+      ...original.toObject(),
+      ...req.body
+    });
+
     const actualizado=await Moneda.findByIdAndUpdate(
       req.params.id,
-      req.body,
+      {...req.body,...paypalNormalizado},
       {new:true,runValidators:true}
     ).session(session);
 

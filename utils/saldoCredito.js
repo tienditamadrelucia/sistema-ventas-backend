@@ -37,7 +37,9 @@ export async function saldoCredito(venta,session=null,movimientos=null){
     }
     for(const m of lista){
       if(!operaciones.includes(m.operacion))continue;
-      const usd=importe(m,"efectivoD")+importe(m,"zelle");
+      const usd=importe(m,"efectivoD")+
+        importe(m,"zelle")+
+        importe(m,"paypal");
       const cop=importe(m,"efectivoP")+importe(m,"transferenciaP");
       const bs=importe(m,"efectivoBs")+importe(m,"transferenciaBs")+
         importe(m,"puntoBs")+importe(m,"pagomovilBs");

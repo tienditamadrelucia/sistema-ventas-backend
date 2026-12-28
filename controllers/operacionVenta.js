@@ -4,7 +4,7 @@ import {actualizarEstadoCredito} from "../utils/saldoCredito.js";
 import {ventaVinculada,vincularVentaPedido} from "../utils/facturacionPedidos.js";
 import Ventas from "../models/dbVentas.js";
 import Vendidos from "../models/dbVendidos.js";
-import Moneda from "../models/dbMoneda.js";
+import Moneda,{normalizarPagoPaypal} from "../models/dbMoneda.js";
 import Producto from "../models/Producto.js";
 import Tasas from "../models/dbTasas.js";
 import Contador from "../models/Contador.js";
@@ -45,7 +45,7 @@ const porSede = (sede) =>
         ]
       };
 
-const montos = [
+const montos=[
   "efectivoP",
   "transferenciaP",
   "efectivoBs",
@@ -54,10 +54,11 @@ const montos = [
   "pagomovilBs",
   "efectivoD",
   "zelle",
+  "paypal",
   "binanceUSDT"
 ];
 
-const referencias = [
+const referencias=[
   "referenciaP",
   "bancoP",
   "referenciaTBs",
@@ -68,9 +69,9 @@ const referencias = [
   "bancoPMBs",
   "referenciaZ",
   "bancoZ",
+  "referenciaPaypal",
   "referenciaBinance"
 ];
-
 
 const redondear = (valor) =>
   Math.round(
@@ -175,6 +176,7 @@ function prepararMoneda(datos, venta, operacion) {
     salida.referenciaBinance = "";
   }
 
+  Object.assign(salida,normalizarPagoPaypal(salida));
   return salida;
 }
 
@@ -904,7 +906,8 @@ const aUSD = (movimiento) => {
 
   const dolares =
     Number(movimiento.efectivoD || 0) +
-    Number(movimiento.zelle || 0);
+    Number(movimiento.zelle || 0) +
+    Number(movimiento.paypal || 0);
 
   const pesos =
     Number(movimiento.efectivoP || 0) +

@@ -2,7 +2,7 @@ import Moneda from "../models/dbMoneda.js";
 import Ventas from "../models/dbVentas.js";
 import CuentaBancaria from "../models/CuentaBancaria.js";
 import MovimientoBancario from "../models/MovimientoBancario.js";
-import ConciliacionBancaria from "../models/ConciliacionBancaria.js";
+import ConciliacionBancaria,{CLASIFICACIONES_BANCARIAS} from "../models/ConciliacionBancaria.js";
 import {fallo,comprobarAcceso,diaComercial} from "../utils/controlCaja.js";
 import {tocarDias,traducirErrorTransaccion} from "../utils/transaccionCaja.js";
 import {CAMPOS_PAGO_BANCARIO,extraerPagosBancarios,normalizarBanco,cuentaSugerida} from "./con_consultaBancaria.js";
@@ -67,12 +67,25 @@ async function obtenerMovimiento(req,id,session=null){
   return {m,cuenta};
 }
 
-function validarIngreso(m,cuenta){
-  if(m.estado!=="ACTIVO"||m.tipo!=="INGRESO"||!cuenta.activa||m.moneda!==cuenta.moneda){
-    throw fallo(409,"El movimiento no es un ingreso bancario activo de esta cuenta.");
+function validarMovimiento(m,cuenta){
+  if(
+    m.estado!=="ACTIVO"||
+    !["INGRESO","EGRESO"].includes(m.tipo)||
+    !cuenta.activa||
+    m.moneda!==cuenta.moneda
+  ){
+    throw fallo(409,"El movimiento no está activo o no corresponde a esta cuenta.");
   }
+
   if(!Number.isSafeInteger(m.montoUnidades)||m.montoUnidades<=0){
     throw fallo(409,"Importe bancario inválido.");
+  }
+}
+
+function validarIngreso(m,cuenta){
+  validarMovimiento(m,cuenta);
+  if(m.tipo!=="INGRESO"){
+    throw fallo(409,"Solo los ingresos pueden vincularse con facturas.");
   }
 }
 
@@ -259,35 +272,54 @@ export async function sugerirConciliacion(req,res){
 }
 
 // =========================================================
-// GUARDAR CONCILIACIÓN
+// GUARDAR CONCILIACIÓN O CLASIFICAR SIN FACTURA
 // =========================================================
 export async function conciliarMovimientoBancario(req,res){
   try{
     exigirAdministradorBancario(req);
-    const b=req.body||{},version=versionValida(b.version);
-    const tipo=b.tipo??"PAGOS",modo=b.modo??"MANUAL";
-    if(!["PAGOS","OTRO_INGRESO"].includes(tipo)||!["MANUAL","AUTOMATICA"].includes(modo)){
+
+    const b=req.body||{};
+    const version=versionValida(b.version);
+    const tipo=b.tipo??"PAGOS";
+    const modo=b.modo??"MANUAL";
+
+    if(
+      !["PAGOS","OTRO_INGRESO","SIN_FACTURA"].includes(tipo)||
+      !["MANUAL","AUTOMATICA"].includes(modo)
+    ){
       throw fallo(400,"Tipo o modo de conciliación inválido.");
     }
+
     const motivo=motivoValido(b.motivo);
+
     const resultado=await transaccionBancaria(async session=>{
       const {m,cuenta}=await obtenerMovimiento(req,req.params.id,session);
-      validarIngreso(m,cuenta);
+
+      if(tipo==="SIN_FACTURA"){
+        validarMovimiento(m,cuenta);
+      }else{
+        validarIngreso(m,cuenta);
+      }
+
       if(m.__v!==version){
         throw fallo(409,"El movimiento cambió. Actualice la consulta.");
       }
+
       await verificarPendiente(m,session);
 
-      // COMPARTIR EL BLOQUEO CON EL REGISTRO DE MOVIMIENTOS
+      // BLOQUEAR OPERACIONES SIMULTÁNEAS
       const bloqueo=await CuentaBancaria.collection.updateOne(
         {_id:cuenta._id},
         {$inc:{__v:1}},
         {session}
       );
+
       if(bloqueo.matchedCount!==1){
         throw fallo(409,"La cuenta bancaria cambió.");
       }
+
       await bloquearMovimiento(m,session);
+
       const datos={
         cuentaId:cuenta._id,
         movimientoId:m._id,
@@ -297,75 +329,111 @@ export async function conciliarMovimientoBancario(req,res){
         loteBanco:m.lote,
         tipo,
         modo,
+        tipoMovimientoBanco:m.tipo,
         montoBancoUnidades:m.montoUnidades,
         motivo,
         conciliadoPor:req.usuarioCaja._id
       };
 
-      // CLASIFICAR INGRESOS QUE NO CORRESPONDEN A VENTAS
-      if(tipo==="OTRO_INGRESO"){
+      // =====================================================
+      // CLASIFICAR MOVIMIENTO SIN FACTURA
+      // =====================================================
+      if(tipo!=="PAGOS"){
         if(modo!=="MANUAL"||
-          !["DONACION","TRASPASO_PROPIO","PARTICIPACION","OTRO"].includes(b.clasificacion)){
-          throw fallo(400,"Seleccione la clasificación del ingreso.");
+          !CLASIFICACIONES_BANCARIAS.includes(b.clasificacion)){
+          throw fallo(400,"Seleccione la clasificación del movimiento.");
         }
-        if(!motivo||!cuenta.sedesOperacion.includes(b.sedeClasificacion)){
-          throw fallo(400,"Indique la sede y el motivo de clasificación.");
+
+        // OBSERVACIÓN OBLIGATORIA ÚNICAMENTE PARA OTROS
+        if(b.clasificacion==="OTRO"&&!motivo){
+          throw fallo(400,"Indique brevemente de qué se trata el movimiento.");
         }
-        comprobarAcceso(req,b.sedeClasificacion);
-        if(b.pagos?.length||b.comisionUnidades!=null&&b.comisionUnidades!==0){
-          throw fallo(400,"Un ingreso clasificado no debe incluir pagos ni comisión.");
+
+        // SEDE AUTOMÁTICA CUANDO LA CUENTA PERTENECE A UNA SOLA SEDE
+        const sede=b.sedeClasificacion??"";
+        const sedeClasificacion=sede||
+          (cuenta.sedesOperacion.length===1?cuenta.sedesOperacion[0]:"");
+
+        if(sedeClasificacion){
+          if(!cuenta.sedesOperacion.includes(sedeClasificacion)){
+            throw fallo(400,"La sede no corresponde a la cuenta.");
+          }
+          comprobarAcceso(req,sedeClasificacion);
         }
+
+        if(
+          b.pagos!=null&&(!Array.isArray(b.pagos)||b.pagos.length)||
+          b.comisionUnidades!=null&&b.comisionUnidades!==0
+        ){
+          throw fallo(400,"Un movimiento sin factura no debe incluir pagos ni comisión de una venta.");
+        }
+
         datos.clasificacion=b.clasificacion;
-        datos.sedeClasificacion=b.sedeClasificacion;
+        datos.sedeClasificacion=sedeClasificacion;
+
+      // =====================================================
+      // CONCILIAR PAGOS DE VENTAS
+      // =====================================================
       }else{
-
-        // CONCILIAR UNO O VARIOS PAGOS
         const pagos=await recuperarPagos(b.pagos,session);
-        for(const p of pagos)validarPagoCompatible(req,p,m,cuenta);
-        const ventas=await verificarFacturas(pagos,session);
 
-        // UTILIZAR EL MISMO BLOQUEO DE DÍA QUE LAS OPERACIONES DE VENTA
+        for(const p of pagos){
+          validarPagoCompatible(req,p,m,cuenta);
+        }
+
+        const ventas=await verificarFacturas(pagos,session);
         const alcances=[...pagos,...ventas];
+
         if(modo==="AUTOMATICA"){
           alcances.push(...cuenta.sedesOperacion.map(s=>({
-            sede:s,
-            fecha:m.fecha
+            sede:s,fecha:m.fecha
           })));
         }
+
         await tocarDias(alcances,session);
 
         const existe=await ConciliacionBancaria.exists({
           estado:"VIGENTE",
           "pagos.clave":{$in:pagos.map(p=>p.clave)}
         }).session(session);
+
         if(existe){
           throw fallo(409,"Uno de los pagos ya está conciliado.");
         }
+
         const total=pagos.reduce((s,p)=>s+p.montoUnidades,0);
         const comision=b.comisionUnidades??0;
-        if(!Number.isSafeInteger(total)||!Number.isSafeInteger(comision)||
-          comision<0||comision>total){
+
+        if(!Number.isSafeInteger(total)||
+          !Number.isSafeInteger(comision)||comision<0||comision>total){
           throw fallo(400,"Monto de pagos o comisión inválidos.");
         }
+
         const diferencia=m.montoUnidades-(total-comision);
+
         const sinEvidencia=pagos.some(p=>
           !(p.referencia&&p.referencia===m.referencia)&&
-          !(p.metodo==="PUNTO"&&p.lote&&p.lote===m.lote));
+          !(p.metodo==="PUNTO"&&p.lote&&p.lote===m.lote)
+        );
+
         const revisar=sinEvidencia||pagos.some(p=>
           !cuentaSugerida(p,[cuenta])||
           dia(p.fecha)>dia(m.fecha)||
-          p.metodo==="PUNTO"&&(!p.lote||m.lote&&p.lote!==m.lote));
+          p.metodo==="PUNTO"&&(!p.lote||m.lote&&p.lote!==m.lote)
+        );
+
         if((diferencia!==0||comision>0||revisar)&&!motivo){
           throw fallo(400,"Justifique la diferencia, comisión o falta de coincidencia bancaria.");
         }
 
-        // REVALIDAR LA COINCIDENCIA AUTOMÁTICA
         if(modo==="AUTOMATICA"){
           const p=await coincidenciaUnica(m,cuenta,session);
+
           if(!p||pagos.length!==1||p.clave!==pagos[0].clave||comision||diferencia){
             throw fallo(409,"No existe una coincidencia automática única y exacta.");
           }
         }
+
         Object.assign(datos,{
           pagos:pagos.map(p=>({
             monedaId:p.monedaId,
@@ -386,16 +454,18 @@ export async function conciliarMovimientoBancario(req,res){
         });
       }
 
-      // GUARDAR CONCILIACIÓN
       const conciliacion=new ConciliacionBancaria(datos);
       await conciliacion.save({session});
+
       return conciliacion;
     });
+
     return res.status(201).json({
       ok:true,
       conciliacion:resultado,
       mensaje:"Conciliación guardada correctamente."
     });
+
   }catch(error){
     return responderError(res,error);
   }
