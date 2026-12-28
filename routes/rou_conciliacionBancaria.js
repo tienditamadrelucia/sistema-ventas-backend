@@ -1,146 +1,101 @@
+import express from "express";
+import {autenticar} from "../utils/controlCaja.js";
+import {consultarPagosBancarios} from "../controllers/con_consultaBancaria.js";
+import {
+  listarCuentasBancarias,inicializarCuentas,
+  listarMovimientosBancarios,registrarMovimientoBancario,
+  anularMovimientoBancario
+} from "../controllers/con_movimientosBancarios.js";
+import {
+  sugerirConciliacion,conciliarMovimientoBancario,
+  historialConciliacionBancaria,revertirConciliacionBancaria
+} from "../controllers/con_conciliacionBancaria.js";
+import {
+  previsualizarImportacionBancaria,confirmarImportacionBancaria
+} from "../controllers/con_importacionBancaria.js";
+
+const router=express.Router();
+
 // =========================================================
-// LISTAR MOVIMIENTOS REALES DE UNA CUENTA
+// SESIÓN Y PERMISOS
 // =========================================================
-export async function listarMovimientosBancarios(req,res){
-  try{
-    await obtenerCuentaBancaria(req,req.query.cuentaId);
+router.use(autenticar);
 
-    const desde=fechaBanco(req.query.desde);
-    const hasta=fechaBanco(req.query.hasta);
-    const fin=new Date(hasta.getTime()+86400000);
+router.use((req,res,next)=>{
+  if(["GET","HEAD","OPTIONS"].includes(req.method))return next();
 
-    if(desde>hasta||fin-desde>93*86400000){
-      throw fallo(400,"Seleccione un período válido de hasta 93 días.");
-    }
-
-    const estado=opcion(
-      req.query.estado,
-      ["TODOS","ACTIVO","ANULADO"],
-      "Estado","ACTIVO"
-    );
-
-    const tipo=opcion(
-      req.query.tipo,
-      ["TODOS","INGRESO","EGRESO"],
-      "Tipo","TODOS"
-    );
-
-    const situacion=opcion(
-      req.query.situacion,
-      ["TODOS","PENDIENTE","CONCILIADO","CLASIFICADO","ANULADO","NO_APLICA"],
-      "Situación","TODOS"
-    );
-
-    const buscar=texto(req.query.buscar,150,"la búsqueda").toUpperCase();
-
-    const filtro={
-      cuentaId:req.query.cuentaId,
-      fecha:{$gte:desde,$lt:fin}
-    };
-
-    if(estado!=="TODOS")filtro.estado=estado;
-    if(tipo!=="TODOS")filtro.tipo=tipo;
-
-    const movimientos=await MovimientoBancario.find(filtro)
-      .sort({fecha:1,_id:1})
-      .limit(10001)
-      .lean();
-
-    if(movimientos.length>10000){
-      throw fallo(400,"Hay demasiados movimientos. Reduzca el período.");
-    }
-
-    // CARGAR CONCILIACIONES Y CLASIFICACIONES
-    const conc=new Map();
-
-    for(let i=0;i<movimientos.length;i+=500){
-      const ids=movimientos.slice(i,i+500).map(m=>m._id);
-
-      const lista=await ConciliacionBancaria.find({
-        movimientoId:{$in:ids},
-        estado:"VIGENTE"
-      })
-        .select("movimientoId tipo clasificacion sedeClasificacion")
-        .lean();
-
-      for(const c of lista){
-        conc.set(String(c.movimientoId),c);
-      }
-    }
-
-    // DETERMINAR EL ESTADO DE CADA MOVIMIENTO
-    const filas=movimientos.map(m=>{
-      const c=conc.get(String(m._id));
-
-      const estadoConciliacion=
-        m.estado==="ANULADO"?"ANULADO":
-        c?(c.tipo==="PAGOS"?"CONCILIADO":"CLASIFICADO"):
-        m.tipo==="EGRESO"?"NO_APLICA":"PENDIENTE";
-
-      return {
-        ...m,
-        estadoConciliacion,
-        tipoConciliacion:c?.tipo||null,
-        clasificacion:c?.clasificacion||"",
-        sedeClasificacion:c?.sedeClasificacion||"",
-        conciliacionId:c?String(c._id):null
-      };
-    }).filter(m=>
-      (situacion==="TODOS"||m.estadoConciliacion===situacion)&&
-      (!buscar||[m.referencia,m.lote,m.descripcion].some(
-        t=>String(t??"").toUpperCase().includes(buscar)
-      ))
-    );
-
-    // TOTALES SEPARADOS
-    const resumen={
-      ingresosUnidades:0,
-      egresosUnidades:0,
-      pendientesUnidades:0,
-      conciliadosUnidades:0,
-      clasificadosIngresosUnidades:0,
-      clasificadosEgresosUnidades:0
-    };
-
-    for(const m of filas){
-      if(m.estado!=="ACTIVO")continue;
-
-      if(m.tipo==="INGRESO"){
-        resumen.ingresosUnidades+=m.montoUnidades;
-      }else{
-        resumen.egresosUnidades+=m.montoUnidades;
-      }
-
-      if(m.estadoConciliacion==="PENDIENTE"){
-        resumen.pendientesUnidades+=m.montoUnidades;
-      }
-
-      if(m.estadoConciliacion==="CONCILIADO"){
-        resumen.conciliadosUnidades+=m.montoUnidades;
-      }
-
-      if(m.estadoConciliacion==="CLASIFICADO"){
-        const campo=m.tipo==="INGRESO"
-          ?"clasificadosIngresosUnidades"
-          :"clasificadosEgresosUnidades";
-
-        resumen[campo]+=m.montoUnidades;
-      }
-    }
-
-    if(Object.values(resumen).some(n=>!Number.isSafeInteger(n))){
-      throw fallo(400,"Reduzca el período para calcular los totales.");
-    }
-
-    return res.json({
-      ok:true,
-      movimientos:filas,
-      resumen,
-      total:filas.length,
-      puedeConciliar:req.usuarioCaja.rol==="ADMINISTRADOR"
+  if(req.usuarioCaja?.rol!=="ADMINISTRADOR"){
+    return res.status(403).json({
+      ok:false,
+      mensaje:"Solo la administradora puede modificar la conciliación bancaria."
     });
-
-  }catch(error){
-    return responderError(res,error);
   }
-}
+
+  if(!req.is("application/json")){
+    return res.status(415).json({
+      ok:false,
+      mensaje:"Envíe los datos en formato JSON."
+    });
+  }
+
+  return next();
+});
+
+// LÍMITE PARA IMPORTACIONES
+router.use("/importacion",express.json({limit:"2mb"}));
+router.use(express.json());
+
+// =========================================================
+// CUENTAS BANCARIAS
+// =========================================================
+router.get("/cuentas",listarCuentasBancarias);
+router.post("/cuentas/inicializar",inicializarCuentas);
+
+// =========================================================
+// PAGOS ELECTRÓNICOS REGISTRADOS
+// =========================================================
+router.get("/pagos",consultarPagosBancarios);
+
+// =========================================================
+// MOVIMIENTOS BANCARIOS
+// =========================================================
+router.get("/movimientos",listarMovimientosBancarios);
+router.post("/movimientos",registrarMovimientoBancario);
+router.post("/movimientos/:id/anular",anularMovimientoBancario);
+
+// =========================================================
+// IMPORTACIÓN
+// =========================================================
+router.post("/importacion/previsualizar",previsualizarImportacionBancaria);
+router.post("/importacion/confirmar",confirmarImportacionBancaria);
+
+// =========================================================
+// CONCILIACIÓN, CLASIFICACIÓN E HISTORIAL
+// =========================================================
+router.get("/movimientos/:id/sugerencia",sugerirConciliacion);
+router.get("/movimientos/:id/historial",historialConciliacionBancaria);
+router.post("/movimientos/:id/conciliar",conciliarMovimientoBancario);
+router.post("/conciliaciones/:id/revertir",revertirConciliacionBancaria);
+
+// =========================================================
+// CONTROL DE ERRORES DE SOLICITUD
+// =========================================================
+router.use((error,req,res,next)=>{
+  if(error.type==="entity.too.large"){
+    return res.status(413).json({
+      ok:false,
+      mensaje:"La solicitud es demasiado grande. Divida la importación en varios lotes."
+    });
+  }
+
+  if(error.type==="entity.parse.failed"){
+    return res.status(400).json({
+      ok:false,
+      mensaje:"Los datos enviados no tienen un formato JSON válido."
+    });
+  }
+
+  return next(error);
+});
+
+export default router;
