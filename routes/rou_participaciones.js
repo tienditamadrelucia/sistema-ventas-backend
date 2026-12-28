@@ -7,6 +7,7 @@ import { FacturaNro, asignarFactura } from "../controllers/con_ventas.js";
 import Moneda from "../models/dbMoneda.js";
 import dbIngresos from "../models/dbIngresos.js";
 import TipoIngreso from "../models/dbTipoIngresos.js";
+import {protegerAnulacionParticipacion} from "../middleware/bloqueoVentas.js";
 
 const router = express.Router();
 
@@ -628,74 +629,87 @@ router.get("/estado-cuenta", async (req, res) => {
 
 // ======================================================
 // ELIMINAR PAGO DE PARTICIPACIÓN
-// SOLO PARA CORREGIR / ANULAR UNA LIQUIDACIÓN
 // ======================================================
-router.delete("/pago/:id", async (req, res) => {
-  try {
-    const pago = await PagoParticipacion.findById(req.params.id);
+router.delete(
+  "/pago/:id",
+  protegerAnulacionParticipacion,
+  async(req,res)=>{
+    try{
+      const session=req.cajaMongo;
+      if(!session?.inTransaction()){
+        throw new Error("Falta la protección transaccional.");
+      }
 
-    if (!pago) {
-      return res.status(404).json({
-        ok: false,
-        mensaje: "Pago de participación no encontrado."
-      });
-    }
+      const pago=await PagoParticipacion.findById(req.params.id)
+        .session(session);
 
-    // 1. Eliminar gasto generado en la sede que pagó
-    if (pago.gastoGenerado) {
-      await dbGastos.findByIdAndDelete(pago.gastoGenerado);
-    } else if (pago.numeroReciboGasto) {
-      await dbGastos.findOneAndDelete({
-        sede: pago.sedePaga,
-        numeroRecibo: pago.numeroReciboGasto,
-        clasificacion: "TRANSFERENCIA_PARTICIPACION"
-      });
-    }
-
-    // 2. Eliminar el ingreso generado
-    if (pago.sedeRecibe === "MONASTERIO") {
-      if (pago.ingresoGenerado) {
-        await dbIngresos.findByIdAndDelete(pago.ingresoGenerado);
-      } else if (pago.numeroReciboIngreso) {
-        await dbIngresos.findOneAndDelete({
-          sede: "MONASTERIO",
-          numeroReciboIngreso: pago.numeroReciboIngreso,
-          origen: "PARTICIPACION"
+      if(!pago){
+        return res.status(404).json({
+          ok:false,
+          mensaje:"Pago de participación no encontrado."
         });
       }
-    }
 
-    // 3. Si recibió TIENDITA, eliminar factura automática y movimiento de moneda
-    if (pago.sedeRecibe === "TIENDITA" && pago.facturaIngresoTiendita) {
-      await Moneda.deleteMany({
-        sede: "TIENDITA",
-        factura: pago.facturaIngresoTiendita
+      // ELIMINAR GASTO GENERADO
+      if(pago.gastoGenerado){
+        await dbGastos.findByIdAndDelete(pago.gastoGenerado)
+          .session(session);
+      }else if(pago.numeroReciboGasto){
+        await dbGastos.findOneAndDelete({
+          sede:pago.sedePaga,
+          numeroRecibo:pago.numeroReciboGasto,
+          clasificacion:"TRANSFERENCIA_PARTICIPACION"
+        }).session(session);
+      }
+
+      // ELIMINAR INGRESO DEL MONASTERIO
+      if(pago.sedeRecibe==="MONASTERIO"){
+        if(pago.ingresoGenerado){
+          await dbIngresos.findByIdAndDelete(pago.ingresoGenerado)
+            .session(session);
+        }else if(pago.numeroReciboIngreso){
+          await dbIngresos.findOneAndDelete({
+            sede:"MONASTERIO",
+            numeroReciboIngreso:pago.numeroReciboIngreso,
+            origen:"PARTICIPACION"
+          }).session(session);
+        }
+      }
+
+      // ELIMINAR INGRESO Y MONEDA DE TIENDITA
+      if(
+        pago.sedeRecibe==="TIENDITA"&&
+        pago.facturaIngresoTiendita
+      ){
+        await Moneda.deleteMany({
+          sede:"TIENDITA",
+          factura:pago.facturaIngresoTiendita
+        }).session(session);
+
+        await ventas.findOneAndDelete({
+          sede:"TIENDITA",
+          factura:pago.facturaIngresoTiendita,
+          origenIngreso:"PARTICIPACION"
+        }).session(session);
+      }
+
+      // ELIMINAR PAGO DE PARTICIPACIÓN
+      await PagoParticipacion.findByIdAndDelete(pago._id)
+        .session(session);
+
+      return res.json({
+        ok:true,
+        mensaje:"Liquidación eliminada correctamente."
       });
-
-      await ventas.findOneAndDelete({
-        sede: "TIENDITA",
-        factura: pago.facturaIngresoTiendita,
-        origenIngreso: "PARTICIPACION"
+    }catch(error){
+      console.error("Error eliminando pago de participación:",error);
+      return res.status(500).json({
+        ok:false,
+        mensaje:error.message||"Error eliminando la liquidación."
       });
     }
-
-    // 4. Eliminar finalmente el pago
-    await PagoParticipacion.findByIdAndDelete(pago._id);
-
-    return res.json({
-      ok: true,
-      mensaje: "Liquidación eliminada correctamente."
-    });
-
-  } catch (error) {
-    console.error("Error eliminando pago de participación:", error);
-
-    return res.status(500).json({
-      ok: false,
-      mensaje: error.message || "Error eliminando la liquidación."
-    });
   }
-});
+);
 
 // ======================================================
 // HISTORIAL DE PAGOS

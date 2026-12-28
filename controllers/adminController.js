@@ -124,46 +124,35 @@ export const detectarDuplicadosMoneda = async (req, res) => {
 // ======================================================
 // ELIMINAR DUPLICADO DE MONEDA
 // ======================================================
-export const limpiarDuplicadoMoneda = async (req, res) => {
-  try {
-    const sede = obtenerSede(req);
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
+export const limpiarDuplicadoMoneda=async(req,res)=>{
+  try{
+    const session=req.cajaMongo;
+    if(!session?.inTransaction()){
+      throw new Error("Falta la protección transaccional.");
+    }
+    const sede=obtenerSede(req);
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
       return res.status(400).json({
-        ok: false,
-        error: "Sede inválida"
+        ok:false,error:"Sede inválida"
       });
     }
 
-    const filtroSede = filtroPorSede(sede);
+    const eliminado=await Moneda.findOneAndDelete({
+      _id:req.params.id,
+      ...filtroPorSede(sede)
+    }).session(session);
 
-    const eliminado = await Moneda.findOneAndDelete({
-      _id: req.params.id,
-      ...filtroSede
-    });
-
-    if (!eliminado) {
+    if(!eliminado){
       return res.status(404).json({
-        ok: false,
-        error:
-          "Registro no encontrado o no pertenece a esta sede"
+        ok:false,
+        error:"Registro no encontrado o no pertenece a esta sede"
       });
     }
 
-    res.json({
-      ok: true
-    });
-
-  } catch (error) {
-    console.error(
-      "Error eliminando duplicado de moneda:",
-      error
-    );
-
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
+    res.json({ok:true});
+  }catch(error){
+    console.error("Error eliminando duplicado de moneda:",error);
+    res.status(500).json({ok:false,error:error.message});
   }
 };
 
@@ -213,46 +202,35 @@ export const detectarDuplicadosVentas = async (req, res) => {
 // ======================================================
 // ELIMINAR VENTA DUPLICADA
 // ======================================================
-export const eliminarVentaDuplicada = async (req, res) => {
-  try {
-    const sede = obtenerSede(req);
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
+export const eliminarVentaDuplicada=async(req,res)=>{
+  try{
+    const session=req.cajaMongo;
+    if(!session?.inTransaction()){
+      throw new Error("Falta la protección transaccional.");
+    }
+    const sede=obtenerSede(req);
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
       return res.status(400).json({
-        ok: false,
-        error: "Sede inválida"
+        ok:false,error:"Sede inválida"
       });
     }
 
-    const filtroSede = filtroPorSede(sede);
+    const eliminado=await Ventas.findOneAndDelete({
+      _id:req.params.id,
+      ...filtroPorSede(sede)
+    }).session(session);
 
-    const eliminado = await Ventas.findOneAndDelete({
-      _id: req.params.id,
-      ...filtroSede
-    });
-
-    if (!eliminado) {
+    if(!eliminado){
       return res.status(404).json({
-        ok: false,
-        error:
-          "Registro no encontrado o no pertenece a esta sede"
+        ok:false,
+        error:"Registro no encontrado o no pertenece a esta sede"
       });
     }
 
-    res.json({
-      ok: true
-    });
-
-  } catch (error) {
-    console.error(
-      "Error eliminando venta duplicada:",
-      error
-    );
-
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
+    res.json({ok:true});
+  }catch(error){
+    console.error("Error eliminando venta duplicada:",error);
+    res.status(500).json({ok:false,error:error.message});
   }
 };
 
@@ -346,45 +324,34 @@ export const detectarDuplicadosVendidos = async (req, res) => {
 // ======================================================
 // ELIMINAR VENDIDO DUPLICADO
 // ======================================================
-export const eliminarVendidoDuplicado = async (req, res) => {
-  try {
-    const sede = obtenerSede(req);
-
-    if (!["TIENDITA", "MONASTERIO"].includes(sede)) {
+export const eliminarVendidoDuplicado=async(req,res)=>{
+  try{
+    const session=req.cajaMongo;
+    if(!session?.inTransaction()){
+      throw new Error("Falta la protección transaccional.");
+    }
+    const sede=obtenerSede(req);
+    if(!["TIENDITA","MONASTERIO"].includes(sede)){
       return res.status(400).json({
-        ok: false,
-        error: "Sede inválida"
+        ok:false,error:"Sede inválida"
       });
     }
 
-    const filtroSede = filtroPorSede(sede);
+    const eliminado=await Vendidos.findOneAndDelete({
+      _id:req.params.id,
+      ...filtroPorSede(sede)
+    }).session(session);
 
-    const eliminado = await Vendidos.findOneAndDelete({
-      _id: req.params.id,
-      ...filtroSede
-    });
-
-    if (!eliminado) {
+    if(!eliminado){
       return res.status(404).json({
-        ok: false,
-        error:
-          "Registro no encontrado o no pertenece a esta sede"
+        ok:false,
+        error:"Registro no encontrado o no pertenece a esta sede"
       });
     }
 
-    res.json({
-      ok: true
-    });
-
-  } catch (error) {
-    console.error(
-      "Error eliminando duplicado de vendidos:",
-      error
-    );
-
-    res.status(500).json({
-      ok: false,
-      error: error.message
-    });
+    res.json({ok:true});
+  }catch(error){
+    console.error("Error eliminando duplicado de vendidos:",error);
+    res.status(500).json({ok:false,error:error.message});
   }
 };
