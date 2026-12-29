@@ -206,7 +206,41 @@ async function registrarEntregaVenta(p,v,l,e,n,req,session){
 
   // COMPROBAR EXISTENCIAS EN ENTREGAS RETROACTIVAS
 if(e.fecha<diaEntrega(new Date())){
-  await comprobarDescuentoRetroactivo(producto,v.sede,fecha,n,session);
+  if(req.usuarioCaja?.rol!=="ADMINISTRADOR"){
+    await comprobarDescuentoRetroactivo(producto,v.sede,fecha,n,session);
+  }else{
+    const hoy=new Date(diaEntrega(new Date())+"T00:00:00.000Z");
+    const alertas=[];
+    for(let dia=new Date(fecha);dia<=hoy;dia.setUTCDate(dia.getUTCDate()+1)){
+      const d=dia.toISOString().slice(0,10);
+      const s=await saldoInventario(producto,v.sede,session,{hasta:new Date(+dia+86400000)});
+      if(!Number.isFinite(s.stockReal))throw fallo(409,"No se pudo verificar el inventario de "+producto.descripcion+".");
+      if(s.fechaBase&&s.fechaBase>fecha)throw fallo(409,"Existe una base de inventario posterior a la entrega. Requiere conciliación.");
+      const restante=cantidad(s.stockReal-n);
+      if(restante< -0.000001){
+        if(+dia===+fecha||+dia===+hoy)throw fallo(409,"Existencia insuficiente de "+producto.descripcion+" al "+d+".");
+        alertas.push({fecha:d,saldo:restante});
+      }
+    }
+    if(alertas.length){
+      const h=p.historial.find(x=>id(x._id)===e.clave.split(":")[0]);
+      if(!h)throw fallo(409,"No se encontró el historial de la entrega.");
+      const aviso="ADVERTENCIA DE INVENTARIO: "+producto.descripcion+
+        " presenta saldo negativo intermedio. Primer día: "+alertas[0].fecha+
+        ". Requiere conciliación.";
+      const observacion=[h.observaciones,aviso].filter(Boolean).join("\n");
+      const cambios={
+        $push:{"historial.$.cambios.alertasInventario":{
+          productoId:l.productoId,cantidad:n,fechaEntrega:e.fecha,saldos:alertas,
+          registradoPor:req.usuarioCaja._id,fechaRegistro:new Date()
+        }}
+      };
+      if(observacion.length<=2000)cambios.$set={"historial.$.observaciones":observacion};
+      const r=await Pedido.collection.updateOne({_id:p._id,"historial._id":h._id},cambios,{session});
+      if(r.matchedCount!==1)throw fallo(409,"No se pudo registrar la advertencia de inventario.");
+      if(observacion.length<=2000)h.observaciones=observacion;
+    }
+  }
 }
 
   const vendido=await Vendidos.findOne({
