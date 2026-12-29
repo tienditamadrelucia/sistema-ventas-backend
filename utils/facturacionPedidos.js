@@ -7,11 +7,11 @@ import Cliente from "../models/Cliente.js";
 import Salida from "../models/dbSalidas.js";
 import Entrada from "../models/Entrada.js";
 import {configuracionHuevos} from "./inventarioHuevos.js";
-import {saldoInventario,filtroSedeStock} from "./saldoInventario.js";
 import {fallo,comprobarAcceso,comprobarPeriodoTrasladado,comprobarAbierta} from "./controlCaja.js";
 import {tocarDias} from "./transaccionCaja.js";
 import {entregaDirectaRubio} from "./controlPedidos.js";
 import {sedeCredito} from "./saldoCredito.js";
+import {saldoInventario,filtroSedeStock,comprobarDescuentoRetroactivo} from "./saldoInventario.js";
 
 // =========================================================
 // FUNCIONES AUXILIARES
@@ -203,6 +203,12 @@ async function registrarEntregaVenta(p,v,l,e,n,req,session){
   if(saldo.stockReal===null||saldo.stockReal+1e-6<n){
     throw fallo(409,"No hay saldo de inventario confirmado suficiente para registrar la entrega de "+producto.descripcion+".");
   }
+
+  // COMPROBAR EXISTENCIAS EN ENTREGAS RETROACTIVAS
+if(e.fecha<diaEntrega(new Date())){
+  await comprobarDescuentoRetroactivo(producto,v.sede,fecha,n,session);
+}
+
   const vendido=await Vendidos.findOne({
     _id:l.vendidoId,factura:v.factura,productoId:l.productoId,...filtroSedeStock(v.sede)
   }).session(session);

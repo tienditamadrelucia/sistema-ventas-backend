@@ -279,3 +279,32 @@ export async function saldoInventario(producto,sede,session,opciones={}){
     incidencias
   };
 }
+
+// =========================================================
+// VALIDAR EXISTENCIAS PARA UN DESCUENTO RETROACTIVO
+// =========================================================
+export async function comprobarDescuentoRetroactivo(producto,sede,fecha,cantidad,session){
+  const inicio=fechaValida(fecha);
+  if(!inicio||!Number.isFinite(cantidad)||cantidad<=0){
+    throw fallo(400,"Datos de descuento retroactivo inválidos.");
+  }
+  const hoy=new Date(new Intl.DateTimeFormat("sv-SE",{
+    timeZone:"America/Caracas",
+    year:"numeric",month:"2-digit",day:"2-digit"
+  }).format(new Date())+"T00:00:00.000Z");
+  if(inicio>hoy)throw fallo(400,"La fecha de entrega no puede ser futura.");
+  for(let dia=new Date(inicio);dia<=hoy;dia.setUTCDate(dia.getUTCDate()+1)){
+    const hasta=new Date(dia.getTime()+86400000);
+    const saldo=await saldoInventario(producto,sede,session,{hasta});
+    const fechaRevision=dia.toISOString().slice(0,10);
+    if(saldo.stockReal===null||!Number.isFinite(saldo.stockReal)){
+      throw fallo(409,`No se pudo verificar el inventario de ${producto.descripcion} al ${fechaRevision}.`);
+    }
+    if(saldo.fechaBase&&saldo.fechaBase>inicio){
+      throw fallo(409,"Existe una base de inventario posterior a la entrega. Requiere conciliación administrativa.");
+    }
+    if(saldo.stockReal-cantidad< -0.000001){
+      throw fallo(409,`La entrega dejaría existencias negativas de ${producto.descripcion} al ${fechaRevision}. Disponible: ${saldo.stockReal}.`);
+    }
+  }
+}

@@ -3450,14 +3450,53 @@ export async function entregarPedidoCliente(req, res) {
       } else if (!pedido.fechaUltimaRecepcionTiendita) {
         throw fallo(409, "Todavía no se han recibido productos de este pedido en la Tiendita.");
       }
+
       // COMPROBAR VERSIÓN
       if (!Number.isSafeInteger(datos.version) || datos.version !== pedido.__v) {
         throw fallo(409, "El pedido fue actualizado. Consulte nuevamente las cantidades.");
       }
       const identificadores = new Set();
       const cambios = [];
-      const fechaEntregaReal = new Date();
-      // REGISTRAR ARTÍCULOS ENTREGADOS
+      const fechaEntregaReal=fechaOperacionPedido(req,datos.fechaEntregaReal,datos.horaEntregaReal);
+        if(fechaEntregaReal<new Date(pedido.fechaPedido)){
+          throw fallo(400,"La fecha real de entrega no puede ser anterior a la fecha del pedido.");
+        }
+
+      // VALIDAR FECHAS DE ENTREGAS ANTERIORES
+      for(const h of pedido.historial||[]){
+        if(!["ENTREGA_COMPLETA_CLIENTE","ENTREGA_PARCIAL_CLIENTE"].includes(h.accion))continue;
+          const anterior=new Date(h.cambios?.fechaEntregaReal||h.fecha);
+        if(fechaEntregaReal<anterior){
+          throw fallo(409,"La fecha indicada no puede ser anterior a una entrega al cliente ya registrada.");
+          }
+        }
+      
+      // PROTEGER CIERRES EN ENTREGAS CON FECHA MANUAL
+      if(datos.fechaEntregaReal!==undefined||datos.horaEntregaReal!==undefined){
+        const fecha=new Date(`${diaRealPedido(fechaEntregaReal)}T00:00:00.000Z`);
+          await bloquearFechasPedido([{fecha,sede}],session);
+        }
+
+      // CONSULTAR RECEPCIONES ANTERIORES A LA ENTREGA
+const cantidadesRecibidas=new Map();
+if(!directa){
+  const envios=await EnvioPedido.find({
+    pedidoId:pedido._id,
+    sedeDestino:TIENDITA,
+    estado:{$in:["RECIBIDO","RECIBIDO_CON_NOVEDADES"]},
+    fechaRecepcion:{$ne:null,$lte:fechaEntregaReal}
+  }).select("articulos.articuloPedidoId articulos.cantidadRecibida").session(session).lean();
+  for(const envio of envios){
+    for(const a of envio.articulos){
+      const clave=String(a.articuloPedidoId);
+      cantidadesRecibidas.set(clave,redondearCantidad(
+        (cantidadesRecibidas.get(clave)||0)+a.cantidadRecibida
+      ));
+    }
+  }
+}
+      
+        // REGISTRAR ARTÍCULOS ENTREGADOS
       for (const dato of datos.articulos) {
         if (!dato || typeof dato !== "object" || Array.isArray(dato)) {
           throw fallo(400, "Artículo de entrega inválido.");
@@ -3477,6 +3516,16 @@ export async function entregarPedidoCliente(req, res) {
         if (cantidad > disponible) {
           throw fallo(409, `Solo puede entregar ${disponible} de ${articulo.descripcion}.`);
         }
+
+        // COMPROBAR DISPONIBILIDAD EN LA FECHA REAL DE ENTREGA
+        if(!directa){
+          const recibido=cantidadesRecibidas.get(String(articulo._id))||0;
+          const disponibleFecha=redondearCantidad(recibido-articulo.cantidadEntregada);
+          if(cantidad>disponibleFecha){
+            throw fallo(409,`No puede registrar la entrega de ${articulo.descripcion} en esa fecha y hora. Cantidad disponible según las recepciones: ${Math.max(0,disponibleFecha)}.`);
+          }
+        }
+
         const cantidadAnterior = articulo.cantidadEntregada;
         articulo.cantidadEntregada = redondearCantidad(cantidadAnterior + cantidad);
         if (directa) {
