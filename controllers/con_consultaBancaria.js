@@ -57,6 +57,16 @@ export function normalizarBanco(valor){
   return nombres[n]||n;
 }
 
+// COMPARAR REFERENCIAS SIN ELIMINAR CEROS A LA IZQUIERDA
+export function tipoCoincidenciaReferencia(a,b){
+  const x=texto(a),y=texto(b);
+  if(x&&x===y)return "COMPLETA";
+  const digitos=v=>/^[0-9\s-]+$/.test(v)?v.replace(/[\s-]/g,""):"";
+  const nx=digitos(x),ny=digitos(y);
+  return nx.length>=6&&ny.length>=6&&nx.slice(-6)===ny.slice(-6)
+    ?"ULTIMOS_6":"";
+}
+
 // DETERMINAR CUENTA RECEPTORA
 export function cuentaSugerida(pago,cuentas){
   const banco=normalizarBanco(pago.banco);
@@ -301,8 +311,9 @@ export async function consultarPagosBancarios(req,res){
         fila.cuentaId!==cuentaId)continue;
       if(banco&&banco!=="TODOS"&&
         normalizarBanco(fila.bancoCuenta)!==normalizarBanco(banco))continue;
-      if(buscar&&![fila.factura,fila.cliente,fila.referencia,fila.lote]
-        .some(x=>texto(x).toUpperCase().includes(buscar)))continue;
+      if(buscar&&![fila.factura,fila.cliente,fila.referencia,fila.lote].some(x=>
+        texto(x).toUpperCase().includes(buscar))&&
+        tipoCoincidenciaReferencia(fila.referencia,buscar)!=="ULTIMOS_6")continue;
 
       lista.push(fila);
     }

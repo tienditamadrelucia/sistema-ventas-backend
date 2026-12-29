@@ -5,7 +5,13 @@ import MovimientoBancario from "../models/MovimientoBancario.js";
 import ConciliacionBancaria,{CLASIFICACIONES_BANCARIAS} from "../models/ConciliacionBancaria.js";
 import {fallo,comprobarAcceso,diaComercial} from "../utils/controlCaja.js";
 import {tocarDias,traducirErrorTransaccion} from "../utils/transaccionCaja.js";
-import {CAMPOS_PAGO_BANCARIO,extraerPagosBancarios,normalizarBanco,cuentaSugerida} from "./con_consultaBancaria.js";
+import {
+  CAMPOS_PAGO_BANCARIO,
+  extraerPagosBancarios,
+  normalizarBanco,
+  cuentaSugerida,
+  tipoCoincidenciaReferencia
+} from "./con_consultaBancaria.js";
 import {exigirAdministradorBancario,obtenerCuentaBancaria,transaccionBancaria} from "./con_movimientosBancarios.js";
 
 // =========================================================
@@ -103,9 +109,19 @@ function validarPagoCompatible(req,p,m,cuenta){
     (m.metodo&&p.metodo!==m.metodo)){
     throw fallo(409,"El importe, moneda o método del pago no es compatible con la cuenta.");
   }
-  if(p.banco&&normalizarBanco(p.banco)!==normalizarBanco(cuenta.banco)){
-    throw fallo(409,"El banco registrado en el pago no corresponde a esta cuenta.");
-  }
+}
+function bancoDistinto(p,cuenta){
+  return Boolean(p.banco&&normalizarBanco(p.banco)!==normalizarBanco(cuenta.banco));
+}
+// VERIFICAR REFERENCIA, IMPORTE, MÉTODO Y FECHA
+function evidenciaReferenciaIndividual(pagos,m,cuenta,comision){
+  const p=pagos.length===1?pagos[0]:null;
+  const tipo=p?tipoCoincidenciaReferencia(p.referencia,m.referencia):"";
+  const metodoComprobado=p&&(m.metodo?p.metodo===m.metodo:
+    cuenta.metodos.length===1&&cuenta.metodos[0]===p.metodo);
+  const suficiente=Boolean(p&&tipo&&p.metodo!=="PUNTO"&&metodoComprobado&&
+    p.montoUnidades===m.montoUnidades&&comision===0&&dia(p.fecha)<=dia(m.fecha));
+  return {p,tipo,suficiente};
 }
 
 function mismoPago(p,s){
@@ -410,29 +426,60 @@ export async function conciliarMovimientoBancario(req,res){
         }
 
         const diferencia=m.montoUnidades-(total-comision);
+const evidencia=evidenciaReferenciaIndividual(pagos,m,cuenta,comision);
+const porUltimosSeis=evidencia.suficiente&&evidencia.tipo==="ULTIMOS_6";
+const distintos=pagos.filter(p=>bancoDistinto(p,cuenta));
 
-        const sinEvidencia=pagos.some(p=>
-          !(p.referencia&&p.referencia===m.referencia)&&
-          !(p.metodo==="PUNTO"&&p.lote&&p.lote===m.lote)
-        );
+// PERMITIR CONFIRMACIÓN ADMINISTRATIVA DEL BANCO RECEPTOR
+if(distintos.length){
+  if(modo!=="MANUAL"||b.confirmarBancoReceptor!==true){
+    throw fallo(409,"Banco registrado: "+distintos[0].banco+
+      ". Cuenta receptora: "+cuenta.nombre+
+      ". Confirme el banco receptor real.");
+  }
+  if(!evidencia.suficiente||!motivo){
+    throw fallo(400,"Para confirmar otro banco, seleccione un solo pago con referencia coincidente, importe exacto, método compatible, fecha válida, sin comisión e indique el motivo.");
+  }
+}
 
-        const revisar=sinEvidencia||pagos.some(p=>
-          !cuentaSugerida(p,[cuenta])||
-          dia(p.fecha)>dia(m.fecha)||
-          p.metodo==="PUNTO"&&(!p.lote||m.lote&&p.lote!==m.lote)
-        );
+// VERIFICAR COINCIDENCIAS
+const sinEvidencia=pagos.some(p=>
+  !(p.referencia&&p.referencia===m.referencia)&&
+  !(p.metodo==="PUNTO"&&p.lote&&p.lote===m.lote)&&
+  !(porUltimosSeis&&p.clave===evidencia.p.clave));
 
-        if((diferencia!==0||comision>0||revisar)&&!motivo){
-          throw fallo(400,"Justifique la diferencia, comisión o falta de coincidencia bancaria.");
-        }
+const revisar=sinEvidencia||pagos.some(p=>
+  !cuentaSugerida(p,[cuenta])||
+  dia(p.fecha)>dia(m.fecha)||
+  p.metodo==="PUNTO"&&(!p.lote||m.lote&&p.lote!==m.lote)
+);
+if((diferencia!==0||comision>0||revisar)&&!motivo){
+  throw fallo(400,"Justifique la diferencia, comisión o falta de coincidencia bancaria.");
+}
 
-        if(modo==="AUTOMATICA"){
-          const p=await coincidenciaUnica(m,cuenta,session);
+// CONSERVAR VALIDACIÓN AUTOMÁTICA ESTRICTA
+if(modo==="AUTOMATICA"){
+  const p=await coincidenciaUnica(m,cuenta,session);
+  if(!p||pagos.length!==1||p.clave!==pagos[0].clave||comision||diferencia){
+    throw fallo(409,"No existe una coincidencia automática única y exacta.");
+  }
+}
 
-          if(!p||pagos.length!==1||p.clave!==pagos[0].clave||comision||diferencia){
-            throw fallo(409,"No existe una coincidencia automática única y exacta.");
-          }
-        }
+// AUDITORÍA SIN MODIFICAR EL PAGO ORIGINAL
+const notas=[];
+if(porUltimosSeis){
+  notas.push("Coincidencia por los últimos seis dígitos de la referencia.");
+}
+if(distintos.length){
+  notas.push("Banco receptor confirmado por la administradora: "+
+    cuenta.nombre+" ("+cuenta.banco+
+    "). Banco registrado originalmente: "+distintos[0].banco+".");
+}
+const motivoAuditado=[...notas,motivo].filter(Boolean).join(" ");
+if(motivoAuditado.length>1000){
+  throw fallo(400,"Reduzca la observación para conservar la auditoría completa.");
+}
+datos.motivo=motivoAuditado;
 
         Object.assign(datos,{
           pagos:pagos.map(p=>({
