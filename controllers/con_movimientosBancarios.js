@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import CuentaBancaria,{SEDES_BANCARIAS} from "../models/CuentaBancaria.js";
+import CuentaBancaria,{SEDES_BANCARIAS,toleranciaCuenta,toleranciaValida,TOLERANCIA_MAXIMA_BS} from "../models/CuentaBancaria.js";
 import MovimientoBancario from "../models/MovimientoBancario.js";
 import ConciliacionBancaria,{filtroMovimientosConciliacion,idsMovimientosConciliacion} from "../models/ConciliacionBancaria.js";
 import {fallo,diaComercial,comprobarAcceso} from "../utils/controlCaja.js";
@@ -9,7 +9,7 @@ import {inicializarCuentasBancarias} from "../utils/configuracionCuentasBancaria
 // =========================================================
 // VALIDACIONES Y CONTROL DE ACCESO
 // =========================================================
-const CAMPOS_CUENTA="codigo nombre banco moneda sedeTitular sedesOperacion metodos activa";
+const CAMPOS_CUENTA="codigo nombre banco moneda sedeTitular sedesOperacion metodos activa toleranciaConciliacionUnidades";
 const texto=(v,max,nombre,obligatorio=false)=>{
   if(v==null)v="";
   if(typeof v!=="string"||v.trim().length>max||obligatorio&&!v.trim()){
@@ -134,11 +134,43 @@ export async function listarCuentasBancarias(req,res){
       sedesOperacion:{$in:sede==="TODAS"?permitidas:[sede]}
     }).select(CAMPOS_CUENTA).sort({moneda:1,nombre:1}).lean();
     return res.json({ok:true,
-      cuentas:cuentas.map(c=>({...c,
+      cuentas:cuentas.map(c=>({...c,toleranciaConciliacionUnidades:toleranciaCuenta(c),
         accesoEstadoBancario:c.sedesOperacion.length>0&&c.sedesOperacion.every(s=>permitidas.includes(s))
       })),
       puedeConciliar:req.usuarioCaja.rol==="ADMINISTRADOR"
     });
+  }catch(error){return responderError(res,error);}
+}
+
+// =========================================================
+// CONSULTAR Y CONFIGURAR TOLERANCIA POR CUENTA (ADMINISTRADORA)
+// =========================================================
+export async function consultarToleranciaBancaria(req,res){
+  try{
+    exigirAdministradorBancario(req);
+    const cuenta=await obtenerCuentaBancaria(req,req.params.id);
+    const tolerancia=toleranciaCuenta(cuenta);
+    if(tolerancia===null)throw fallo(409,"Revise la configuración de tolerancia de la cuenta.");
+    return res.json({ok:true,toleranciaUnidades:tolerancia,maximoUnidades:cuenta.moneda==="BS"?TOLERANCIA_MAXIMA_BS:0});
+  }catch(error){return responderError(res,error);}
+}
+export async function guardarToleranciaBancaria(req,res){
+  try{
+    exigirAdministradorBancario(req);
+    const cuenta=await obtenerCuentaBancaria(req,req.params.id);
+    if(cuenta.moneda!=="BS"||!cuenta.activa)throw fallo(400,"Solo configure la tolerancia de cuentas activas en bolívares.");
+    const antes=toleranciaCuenta(cuenta),{toleranciaUnidades:n,toleranciaAnteriorUnidades:esperada}=req.body||{};
+    if(!toleranciaValida(n))throw fallo(400,"Indique una tolerancia entre 0,00 y 100,00 Bs.");
+    if(antes===null||esperada!==antes)throw fallo(409,"La tolerancia cambió. Consulte el valor vigente antes de guardar.");
+    if(n!==antes){
+      const ahora=new Date();
+      const r=await CuentaBancaria.collection.updateOne({_id:cuenta._id,__v:cuenta.__v},{$set:{
+        toleranciaConciliacionUnidades:n,toleranciaAnteriorUnidades:antes,fechaCambioTolerancia:ahora,
+        cambioToleranciaPor:req.usuarioCaja._id,modificadoPor:req.usuarioCaja._id,updatedAt:ahora
+      },$inc:{__v:1}});
+      if(r.matchedCount!==1)throw fallo(409,"La cuenta cambió. Consulte nuevamente la tolerancia.");
+    }
+    return res.json({ok:true,toleranciaUnidades:n,maximoUnidades:TOLERANCIA_MAXIMA_BS,mensaje:"Tolerancia guardada correctamente."});
   }catch(error){return responderError(res,error);}
 }
 

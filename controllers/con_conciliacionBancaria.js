@@ -1,6 +1,6 @@
 import Moneda from "../models/dbMoneda.js";
 import Ventas from "../models/dbVentas.js";
-import CuentaBancaria from "../models/CuentaBancaria.js";
+import CuentaBancaria,{toleranciaCuenta} from "../models/CuentaBancaria.js";
 import MovimientoBancario from "../models/MovimientoBancario.js";
 import ConciliacionBancaria,{CLASIFICACIONES_BANCARIAS,filtroMovimientosConciliacion,idsMovimientosConciliacion,diferenciaCompatibleConciliacion} from "../models/ConciliacionBancaria.js";
 import {fallo,comprobarAcceso,diaComercial} from "../utils/controlCaja.js";
@@ -76,7 +76,7 @@ function bancoDistinto(p,cuenta){
   return Boolean(p.banco&&normalizarBanco(p.banco)!==normalizarBanco(cuenta.banco));
 }
 // EVIDENCIA DEL CONJUNTO: RECONCILIAR TOTALES, NO INVENTAR REPARTOS
-function evidenciaVinculacion(pagos,movimientos,cuenta,comision,totalBanco,total){
+function evidenciaVinculacion(pagos,movimientos,cuenta,comision,totalBanco,total,tolerancia){
   const referencias=pagos.filter(p=>p.metodo!=="PUNTO").map(p=>{
     const tipos=movimientos.filter(m=>!m.metodo||p.metodo===m.metodo)
       .map(m=>tipoCoincidenciaReferencia(p.referencia,m.referencia));
@@ -94,7 +94,7 @@ function evidenciaVinculacion(pagos,movimientos,cuenta,comision,totalBanco,total
     dias.every(f=>movimientos.filter(m=>dia(m.fecha)<=f).reduce((s,m)=>s+m.montoUnidades,0)
       <=pagos.filter(p=>dia(p.fecha)<=f).reduce((s,p)=>s+p.montoUnidades,0)+excesoAdmisible);
   const suficiente=metodoCompatible&&fechasCompatibles&&comision===0&&
-    diferenciaCompatibleConciliacion(cuenta.moneda,totalBanco-total);
+    diferenciaCompatibleConciliacion(cuenta.moneda,totalBanco-total,tolerancia);
   return {suficiente,metodo,metodoCompatible,fechasCompatibles,
     requiereConfirmarMetodo:cuenta.metodos.length>1&&movimientos.some(m=>!m.metodo),
     referenciasSinCoincidir:referencias.filter(r=>!r.tipo).map(r=>r.p),
@@ -333,8 +333,13 @@ export async function conciliarMovimientoBancario(req,res){
         if(!Number.isSafeInteger(total)||!Number.isSafeInteger(comision)||comision<0||comision>total){
           throw fallo(400,"Monto de pagos o comisión inválidos.");
         }
+        const tolerancia=toleranciaCuenta(cuenta);
+        if(tolerancia===null)throw fallo(409,"Revise la tolerancia configurada en la cuenta.");
+        if(modo==="MANUAL"&&b.toleranciaEsperadaUnidades!=null&&b.toleranciaEsperadaUnidades!==tolerancia){
+          throw fallo(409,"Cambió la tolerancia de esta cuenta. Consulte nuevamente el valor vigente.");
+        }
         const diferencia=totalBanco-(total-comision);
-        const evidencia=evidenciaVinculacion(pagos,movimientos,cuenta,comision,totalBanco,total);
+        const evidencia=evidenciaVinculacion(pagos,movimientos,cuenta,comision,totalBanco,total,tolerancia);
         const distintos=pagos.filter(p=>bancoDistinto(p,cuenta));
         const referenciasSinCoincidir=evidencia.referenciasSinCoincidir;
         const multipago=pagos.length>1&&!pagos.every(p=>p.metodo==="PUNTO");
@@ -350,7 +355,7 @@ export async function conciliarMovimientoBancario(req,res){
         }
         if(requiereExcepcion){
           if(modo!=="MANUAL"||!evidencia.suficiente){
-            throw fallo(400,"Revise el conjunto: un mismo método distinto de punto, fechas compatibles, sin comisión y total exacto o diferencia de hasta 0,99 Bs.");
+            throw fallo(400,"Revise el conjunto: un mismo método distinto de punto, fechas compatibles, sin comisión y total exacto o diferencia dentro de la tolerancia configurada"+(cuenta.moneda==="BS"?" ("+(tolerancia/100).toFixed(2).replace(".",",")+" Bs.).":". En otras monedas se requiere importe exacto."));
           }
           if(requiereGrupo&&b.confirmarGrupo!==true){
             throw fallo(400,"Confirme que todos los ingresos y pagos seleccionados corresponden entre sí.");
@@ -366,7 +371,7 @@ export async function conciliarMovimientoBancario(req,res){
           throw fallo(400,"Confirme el método de los ingresos bancarios que no lo especifican.");
         }
         if(ajusteCentimos&&(b.confirmarCentimos!==true||!motivo)){
-          throw fallo(400,"Confirme la diferencia de céntimos e indique el motivo.");
+          throw fallo(400,"Confirme la diferencia de importe e indique el motivo.");
         }
         // CONSERVAR EL FLUJO DE LIQUIDACIONES DE PUNTO Y OTRAS DIFERENCIAS JUSTIFICADAS
         const revisar=pagos.some(p=>!cuentaSugerida(p,[cuenta])||
@@ -388,8 +393,8 @@ export async function conciliarMovimientoBancario(req,res){
         if(porUltimosSeis)notas.push("Coincidencia por los últimos seis dígitos de la referencia en "+evidencia.ultimosSeis.length+" pago(s).");
         if(requiereReferencia)notas.push("Comprobantes de "+referenciasSinCoincidir.length+" pago(s) con referencia distinta o ausente verificados por la administradora.");
         if(confirmarMetodo)notas.push("Método confirmado por la administradora para ingresos sin método registrado: "+evidencia.metodo+".");
-        if(ajusteCentimos)notas.push("Diferencia de céntimos confirmada: "+(diferencia>0?"+":"")+
-          (diferencia/100).toFixed(2).replace(".",",")+" Bs. (banco menos sistema).");
+        if(ajusteCentimos)notas.push("Diferencia de importe confirmada: "+(diferencia>0?"+":"")+
+          (diferencia/100).toFixed(2).replace(".",",")+" Bs. (banco menos sistema). Tolerancia vigente: "+(tolerancia/100).toFixed(2).replace(".",",")+" Bs.");
         if(distintos.length)notas.push("Banco receptor confirmado por la administradora: "+cuenta.nombre+
           " ("+cuenta.banco+"). Banco original de "+distintos.length+" pago(s) conservado.");
         const motivoAuditado=[...notas,motivo].filter(Boolean).join(" ");
@@ -402,7 +407,7 @@ export async function conciliarMovimientoBancario(req,res){
             referencia:p.referencia,banco:p.banco,lote:p.lote,montoUnidades:p.montoUnidades
           })),
           referenciasVerificadas:referenciasSinCoincidir.map(p=>p.clave),
-          montoSistemaUnidades:total,comisionUnidades:comision,diferenciaUnidades:diferencia
+          montoSistemaUnidades:total,comisionUnidades:comision,diferenciaUnidades:diferencia,toleranciaAplicadaUnidades:tolerancia
         });
       }
       const conciliacion=new ConciliacionBancaria(datos);

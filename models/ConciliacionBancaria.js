@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import {SEDES_BANCARIAS,MONEDAS_BANCARIAS,METODOS_BANCARIOS} from "./CuentaBancaria.js";
+import {SEDES_BANCARIAS,MONEDAS_BANCARIAS,METODOS_BANCARIOS,toleranciaValida} from "./CuentaBancaria.js";
 import {importeEntero,fechaBancariaValida} from "./MovimientoBancario.js";
 const {Schema}=mongoose;
 const CAMPOS_MONEDA={
@@ -65,6 +65,8 @@ const ConciliacionBancariaSchema=new Schema({
   montoSistemaUnidades:{type:Number,default:0,validate:importeEntero},
   comisionUnidades:{type:Number,default:0,validate:importeEntero},
   diferenciaUnidades:{type:Number,default:0,validate:Number.isSafeInteger},
+  // GUARDAR EL LÍMITE VIGENTE AL CONCILIAR; LOS DOCUMENTOS ANTIGUOS NO SE ALTERAN
+  toleranciaAplicadaUnidades:{type:Number,default:null,validate:n=>n===null||toleranciaValida(n)},
   motivo:{type:String,default:"",trim:true,maxlength:1000},
   estado:{type:String,enum:["VIGENTE","REVERTIDA"],default:"VIGENTE",required:true},
   conciliadoPor:{type:Schema.Types.ObjectId,ref:"Usuario",required:true},
@@ -73,13 +75,15 @@ const ConciliacionBancariaSchema=new Schema({
   fechaReversion:{type:Date,default:null},
   motivoReversion:{type:String,default:"",trim:true,maxlength:1000}
 },{timestamps:true,optimisticConcurrency:true});
-// TOLERANCIA MANUAL: HASTA 99 CÉNTIMOS ÚNICAMENTE EN BOLÍVARES
-export function diferenciaCompatibleConciliacion(moneda,diferencia){
+// LAS CONCILIACIONES ANTIGUAS CONSERVAN SU LÍMITE ORIGINAL; LAS NUEVAS GUARDAN EL VIGENTE
+export function diferenciaCompatibleConciliacion(moneda,diferencia,tolerancia=99){
   return Number.isSafeInteger(diferencia)&&(diferencia===0||
-    moneda==="BS"&&Math.abs(diferencia)<=99);
+    moneda==="BS"&&toleranciaValida(tolerancia)&&Math.abs(diferencia)<=tolerancia);
 }
 // VALIDAR VINCULACIÓN, IMPORTES Y TRAZABILIDAD
 ConciliacionBancariaSchema.pre("validate",function(){
+  if(this.toleranciaAplicadaUnidades!=null&&(!toleranciaValida(this.toleranciaAplicadaUnidades)||
+    this.moneda!=="BS"&&this.toleranciaAplicadaUnidades!==0))throw new Error("Tolerancia de conciliación inválida.");
   const pagos=this.pagos||[],claves=new Set();
   const movimientos=this.movimientosBanco||[];
   if(movimientos.length){
@@ -94,7 +98,7 @@ ConciliacionBancariaSchema.pre("validate",function(){
     }
     if(movimientos.length>1&&(this.tipo!=="PAGOS"||this.modo!=="MANUAL"||
       this.tipoMovimientoBanco!=="INGRESO"||!pagos.length||
-      this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades)||!this.motivo)){
+      this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades,this.toleranciaAplicadaUnidades??99)||!this.motivo)){
       throw new Error("La agrupación requiere pagos compatibles, diferencia admisible y confirmación administrativa.");
     }
   }
@@ -110,7 +114,7 @@ ConciliacionBancariaSchema.pre("validate",function(){
   const referencias=this.referenciasVerificadas||[];
   if(new Set(referencias).size!==referencias.length||referencias.some(k=>!claves.has(k))||
     referencias.length&&(this.tipo!=="PAGOS"||this.modo!=="MANUAL"||!this.motivo||
-    this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades))){
+    this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades,this.toleranciaAplicadaUnidades??99))){
     throw new Error("Revise la verificación manual de referencias.");
   }
   if(!importeEntero(total))throw new Error("Total de pagos inválido.");
