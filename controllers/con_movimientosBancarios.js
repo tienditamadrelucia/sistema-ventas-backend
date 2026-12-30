@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 import CuentaBancaria,{SEDES_BANCARIAS} from "../models/CuentaBancaria.js";
 import MovimientoBancario from "../models/MovimientoBancario.js";
-import ConciliacionBancaria from "../models/ConciliacionBancaria.js";
+import ConciliacionBancaria,{filtroMovimientosConciliacion,idsMovimientosConciliacion} from "../models/ConciliacionBancaria.js";
 import {fallo,diaComercial,comprobarAcceso} from "../utils/controlCaja.js";
 import {confirmarTransaccion,traducirErrorTransaccion} from "../utils/transaccionCaja.js";
 import {inicializarCuentasBancarias} from "../utils/configuracionCuentasBancarias.js";
@@ -60,37 +60,23 @@ export async function obtenerCuentaBancaria(req,cuentaId,session=null){
 }
 function responderError(res,error){
   const e=traducirErrorTransaccion(error);
-  if(e.name==="ValidationError"){
-    return res.status(400).json({ok:false,mensaje:"Revise los datos del movimiento bancario."});
-  }
-  if(e.name==="VersionError"){
-    return res.status(409).json({ok:false,mensaje:"El movimiento cambió. Actualice la consulta."});
-  }
+  if(e.name==="ValidationError")return res.status(400).json({ok:false,mensaje:"Revise los datos del movimiento bancario."});
+  if(e.name==="VersionError")return res.status(409).json({ok:false,mensaje:"El movimiento cambió. Actualice la consulta."});
   if(!e.estado)console.error("Error en control bancario:",e);
-  return res.status(e.estado||500).json({
-    ok:false,
-    mensaje:e.estado?e.message:"No se pudo completar la operación bancaria."
-  });
+  return res.status(e.estado||500).json({ok:false,
+    mensaje:e.estado?e.message:"No se pudo completar la operación bancaria."});
 }
 
 // IMPORTE EXACTO: SIN SEPARADORES DE MILES
 export function convertirImporteBancario(valor,moneda){
   const dec=moneda==="USDT"?8:2;
-  if(typeof valor!=="string"&&typeof valor!=="number"){
-    throw fallo(400,"Importe inválido.");
-  }
+  if(typeof valor!=="string"&&typeof valor!=="number")throw fallo(400,"Importe inválido.");
   const s=String(valor).trim().replace(",",".");
-  if(!/^\d+(?:\.\d+)?$/.test(s)||s.length>40){
-    throw fallo(400,"Importe inválido.");
-  }
+  if(!/^\d+(?:\.\d+)?$/.test(s)||s.length>40)throw fallo(400,"Importe inválido.");
   const [entera,fraccion=""]=s.split(".");
-  if(fraccion.length>dec){
-    throw fallo(400,"El importe admite hasta "+dec+" decimales.");
-  }
+  if(fraccion.length>dec)throw fallo(400,"El importe admite hasta "+dec+" decimales.");
   const u=Number(BigInt(entera+fraccion.padEnd(dec,"0")));
-  if(!Number.isSafeInteger(u)||u<=0){
-    throw fallo(400,"Indique un importe positivo y válido.");
-  }
+  if(!Number.isSafeInteger(u)||u<=0)throw fallo(400,"Indique un importe positivo y válido.");
   return u;
 }
 
@@ -100,35 +86,25 @@ export function convertirImporteBancario(valor,moneda){
 let indices;
 export function garantizarIndicesBancarios(){
   if(!indices)indices=Promise.all([
-    MovimientoBancario.createIndexes(),
-    ConciliacionBancaria.createIndexes()
-  ]).catch(error=>{
-    indices=null;
-    throw error;
-  });
+    MovimientoBancario.createIndexes(),ConciliacionBancaria.createIndexes()
+  ]).catch(error=>{indices=null;throw error;});
   return indices;
 }
 export async function transaccionBancaria(operar){
   await garantizarIndicesBancarios();
   const session=await mongoose.startSession();
   try{
-    session.startTransaction({
-      readConcern:{level:"snapshot"},
-      writeConcern:{w:"majority"}
-    });
+    session.startTransaction({readConcern:{level:"snapshot"},writeConcern:{w:"majority"}});
     const resultado=await operar(session);
     await confirmarTransaccion(session);
     return resultado;
   }catch(error){
-    if(session.inTransaction()){
-      await session.abortTransaction().catch(()=>{});
-    }
+    if(session.inTransaction())await session.abortTransaction().catch(()=>{});
     throw error;
   }finally{
     await session.endSession();
   }
 }
-
 // SERIALIZAR ALTAS DE LA MISMA CUENTA PARA COMPROBAR DUPLICADOS
 async function bloquearCuenta(cuenta,session){
   const r=await CuentaBancaria.collection.updateOne(
@@ -147,9 +123,7 @@ export async function inicializarCuentas(req,res){
     exigirAdministradorBancario(req);
     const datos=await inicializarCuentasBancarias(req);
     return res.json({ok:true,...datos});
-  }catch(error){
-    return responderError(res,error);
-  }
+  }catch(error){return responderError(res,error);}
 }
 export async function listarCuentasBancarias(req,res){
   try{
@@ -159,18 +133,13 @@ export async function listarCuentasBancarias(req,res){
     const cuentas=await CuentaBancaria.find({
       sedesOperacion:{$in:sede==="TODAS"?permitidas:[sede]}
     }).select(CAMPOS_CUENTA).sort({moneda:1,nombre:1}).lean();
-    return res.json({
-      ok:true,
-      cuentas:cuentas.map(c=>({
-        ...c,
-        accesoEstadoBancario:c.sedesOperacion.length>0&&
-          c.sedesOperacion.every(s=>permitidas.includes(s))
+    return res.json({ok:true,
+      cuentas:cuentas.map(c=>({...c,
+        accesoEstadoBancario:c.sedesOperacion.length>0&&c.sedesOperacion.every(s=>permitidas.includes(s))
       })),
       puedeConciliar:req.usuarioCaja.rol==="ADMINISTRADOR"
     });
-  }catch(error){
-    return responderError(res,error);
-  }
+  }catch(error){return responderError(res,error);}
 }
 
 // =========================================================
@@ -179,145 +148,57 @@ export async function listarCuentasBancarias(req,res){
 export async function listarMovimientosBancarios(req,res){
   try{
     await obtenerCuentaBancaria(req,req.query.cuentaId);
-
-    const desde=fechaBanco(req.query.desde);
-    const hasta=fechaBanco(req.query.hasta);
+    const desde=fechaBanco(req.query.desde),hasta=fechaBanco(req.query.hasta);
     const fin=new Date(hasta.getTime()+86400000);
-
-    if(desde>hasta||fin-desde>93*86400000){
-      throw fallo(400,"Seleccione un período válido de hasta 93 días.");
-    }
-
-    const estado=opcion(
-      req.query.estado,
-      ["TODOS","ACTIVO","ANULADO"],
-      "Estado","ACTIVO"
-    );
-
-    const tipo=opcion(
-      req.query.tipo,
-      ["TODOS","INGRESO","EGRESO"],
-      "Tipo","TODOS"
-    );
-
-    const situacion=opcion(
-      req.query.situacion,
-      ["TODOS","PENDIENTE","CONCILIADO","CLASIFICADO","ANULADO","NO_APLICA"],
-      "Situación","TODOS"
-    );
-
+    if(desde>hasta||fin-desde>93*86400000)throw fallo(400,"Seleccione un período válido de hasta 93 días.");
+    const estado=opcion(req.query.estado,["TODOS","ACTIVO","ANULADO"],"Estado","ACTIVO");
+    const tipo=opcion(req.query.tipo,["TODOS","INGRESO","EGRESO"],"Tipo","TODOS");
+    const situacion=opcion(req.query.situacion,["TODOS","PENDIENTE","CONCILIADO","CLASIFICADO","ANULADO","NO_APLICA"],"Situación","TODOS");
     const buscar=texto(req.query.buscar,150,"la búsqueda").toUpperCase();
-
-    const filtro={
-      cuentaId:req.query.cuentaId,
-      fecha:{$gte:desde,$lt:fin}
-    };
-
+    const filtro={cuentaId:req.query.cuentaId,fecha:{$gte:desde,$lt:fin}};
     if(estado!=="TODOS")filtro.estado=estado;
     if(tipo!=="TODOS")filtro.tipo=tipo;
-
     const movimientos=await MovimientoBancario.find(filtro)
-      .sort({fecha:1,_id:1})
-      .limit(10001)
-      .lean();
-
-    if(movimientos.length>10000){
-      throw fallo(400,"Hay demasiados movimientos. Reduzca el período.");
-    }
-
-    // CARGAR CONCILIACIONES Y CLASIFICACIONES
+      .sort({fecha:1,_id:1}).limit(10001).lean();
+    if(movimientos.length>10000)throw fallo(400,"Hay demasiados movimientos. Reduzca el período.");
     const conc=new Map();
-
     for(let i=0;i<movimientos.length;i+=500){
       const ids=movimientos.slice(i,i+500).map(m=>m._id);
-
       const lista=await ConciliacionBancaria.find({
-        movimientoId:{$in:ids},
-        estado:"VIGENTE"
-      })
-        .select("movimientoId tipo clasificacion sedeClasificacion")
-        .lean();
-
+        ...filtroMovimientosConciliacion(ids),estado:"VIGENTE"
+      }).select("movimientoId movimientosBanco tipo clasificacion sedeClasificacion").lean();
       for(const c of lista){
-        conc.set(String(c.movimientoId),c);
+        for(const id of idsMovimientosConciliacion(c))conc.set(String(id),c);
       }
     }
-
-    // DETERMINAR EL ESTADO DE CADA MOVIMIENTO
     const filas=movimientos.map(m=>{
       const c=conc.get(String(m._id));
-
-      const estadoConciliacion=
-        m.estado==="ANULADO"?"ANULADO":
-        c?(c.tipo==="PAGOS"?"CONCILIADO":"CLASIFICADO"):
-        m.tipo==="EGRESO"?"NO_APLICA":"PENDIENTE";
-
-      return {
-        ...m,
-        estadoConciliacion,
-        tipoConciliacion:c?.tipo||null,
-        clasificacion:c?.clasificacion||"",
-        sedeClasificacion:c?.sedeClasificacion||"",
-        conciliacionId:c?String(c._id):null
-      };
-    }).filter(m=>
-      (situacion==="TODOS"||m.estadoConciliacion===situacion)&&
-      (!buscar||[m.referencia,m.lote,m.descripcion].some(
-        t=>String(t??"").toUpperCase().includes(buscar)
-      ))
-    );
-
-    // TOTALES SEPARADOS
-    const resumen={
-      ingresosUnidades:0,
-      egresosUnidades:0,
-      pendientesUnidades:0,
-      conciliadosUnidades:0,
-      clasificadosIngresosUnidades:0,
-      clasificadosEgresosUnidades:0
-    };
-
+      const estadoConciliacion=m.estado==="ANULADO"?"ANULADO":
+        c?(c.tipo==="PAGOS"?"CONCILIADO":"CLASIFICADO"):m.tipo==="EGRESO"?"NO_APLICA":"PENDIENTE";
+      return {...m,estadoConciliacion,tipoConciliacion:c?.tipo||null,
+        clasificacion:c?.clasificacion||"",sedeClasificacion:c?.sedeClasificacion||"",
+        conciliacionId:c?String(c._id):null};
+    }).filter(m=>(situacion==="TODOS"||m.estadoConciliacion===situacion)&&
+      (!buscar||[m.referencia,m.lote,m.descripcion].some(t=>String(t??"").toUpperCase().includes(buscar))));
+    const resumen={ingresosUnidades:0,egresosUnidades:0,pendientesUnidades:0,conciliadosUnidades:0,
+      clasificadosIngresosUnidades:0,clasificadosEgresosUnidades:0};
     for(const m of filas){
       if(m.estado!=="ACTIVO")continue;
-
-      if(m.tipo==="INGRESO"){
-        resumen.ingresosUnidades+=m.montoUnidades;
-      }else{
-        resumen.egresosUnidades+=m.montoUnidades;
-      }
-
-      if(m.estadoConciliacion==="PENDIENTE"){
-        resumen.pendientesUnidades+=m.montoUnidades;
-      }
-
-      if(m.estadoConciliacion==="CONCILIADO"){
-        resumen.conciliadosUnidades+=m.montoUnidades;
-      }
-
+      if(m.tipo==="INGRESO")resumen.ingresosUnidades+=m.montoUnidades;
+      else resumen.egresosUnidades+=m.montoUnidades;
+      if(m.estadoConciliacion==="PENDIENTE")resumen.pendientesUnidades+=m.montoUnidades;
+      if(m.estadoConciliacion==="CONCILIADO")resumen.conciliadosUnidades+=m.montoUnidades;
       if(m.estadoConciliacion==="CLASIFICADO"){
-        const campo=m.tipo==="INGRESO"
-          ?"clasificadosIngresosUnidades"
-          :"clasificadosEgresosUnidades";
-
+        const campo=m.tipo==="INGRESO"?"clasificadosIngresosUnidades":"clasificadosEgresosUnidades";
         resumen[campo]+=m.montoUnidades;
       }
     }
-
     if(Object.values(resumen).some(n=>!Number.isSafeInteger(n))){
       throw fallo(400,"Reduzca el período para calcular los totales.");
     }
-
-    return res.json({
-      ok:true,
-      movimientos:filas,
-      resumen,
-      total:filas.length,
-      puedeConciliar:req.usuarioCaja.rol==="ADMINISTRADOR"
-    });
-
-  }catch(error){
-    return responderError(res,error);
-  }
+    return res.json({ok:true,movimientos:filas,resumen,total:filas.length,
+      puedeConciliar:req.usuarioCaja.rol==="ADMINISTRADOR"});
+  }catch(error){return responderError(res,error);}
 }
 
 // =========================================================
@@ -328,7 +209,7 @@ export async function registrarMovimientoBancario(req,res){
     exigirAdministradorBancario(req);
     const b=req.body||{};
     const cuentaId=idValido(b.cuentaId,"Cuenta");
-    // CONSERVAR EL ID SI SE REINTENTA EL MISMO ENVÍO
+    // LA PANTALLA DEBE CONSERVAR ESTE ID SI REINTENTA EL MISMO ENVÍO
     const solicitud=texto(b.idSolicitud,36,"el identificador de solicitud",true).toLowerCase();
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(solicitud)){
       throw fallo(400,"Identificador de solicitud inválido.");
@@ -345,61 +226,31 @@ export async function registrarMovimientoBancario(req,res){
       const descripcion=texto(b.descripcion,500,"la descripción");
       const claveOrigen="MANUAL:"+solicitud;
       await bloquearCuenta(cuenta,session);
-      const anterior=await MovimientoBancario.findOne({
-        cuentaId,claveOrigen
-      }).session(session);
+      const anterior=await MovimientoBancario.findOne({cuentaId,claveOrigen}).session(session);
       if(anterior){
-        const coincide=anterior.estado==="ACTIVO"&&
-          anterior.fecha.getTime()===fecha.getTime()&&
-          anterior.tipo===tipo&&anterior.metodo===metodo&&
-          anterior.montoUnidades===montoUnidades&&
-          anterior.referencia===referencia&&anterior.lote===lote&&
-          anterior.descripcion===descripcion;
-        if(!coincide){
-          throw fallo(409,"La solicitud ya fue utilizada. Consulte los movimientos.");
-        }
+        const coincide=anterior.estado==="ACTIVO"&&anterior.fecha.getTime()===fecha.getTime()&&
+          anterior.tipo===tipo&&anterior.metodo===metodo&&anterior.montoUnidades===montoUnidades&&
+          anterior.referencia===referencia&&anterior.lote===lote&&anterior.descripcion===descripcion;
+        if(!coincide)throw fallo(409,"La solicitud ya fue utilizada. Consulte los movimientos.");
         return {movimiento:anterior,existente:true};
       }
-
       // NO REPETIR MOVIMIENTOS CON IGUAL IDENTIFICACIÓN BANCARIA
       if(referencia||lote){
         const duplicado=await MovimientoBancario.exists({
-          cuentaId,
-          fecha,
-          tipo,
-          montoUnidades,
-          referencia,
-          lote,
-          estado:"ACTIVO"
+          cuentaId,fecha,tipo,montoUnidades,referencia,lote,estado:"ACTIVO"
         }).session(session);
-        if(duplicado){
-          throw fallo(409,"Ya existe un movimiento activo con estos datos bancarios.");
-        }
+        if(duplicado)throw fallo(409,"Ya existe un movimiento activo con estos datos bancarios.");
       }
       const movimiento=new MovimientoBancario({
-        cuentaId,
-        moneda:cuenta.moneda,
-        fecha,
-        tipo,
-        metodo,
-        montoUnidades,
-        referencia,
-        lote,
-        descripcion,
-        claveOrigen,
-        origen:"MANUAL",
+        cuentaId,moneda:cuenta.moneda,fecha,tipo,metodo,montoUnidades,
+        referencia,lote,descripcion,claveOrigen,origen:"MANUAL",
         registradoPor:req.usuarioCaja._id
       });
       await movimiento.save({session});
       return {movimiento,existente:false};
     });
-    return res.status(datos.existente?200:201).json({
-      ok:true,
-      ...datos
-    });
-  }catch(error){
-    return responderError(res,error);
-  }
+    return res.status(datos.existente?200:201).json({ok:true,...datos});
+  }catch(error){return responderError(res,error);}
 }
 
 // =========================================================
@@ -411,23 +262,16 @@ export async function anularMovimientoBancario(req,res){
     const id=idValido(req.params.id,"Movimiento");
     const motivo=texto(req.body?.motivo,1000,"el motivo de anulación",true);
     const version=req.body?.version;
-    if(!Number.isSafeInteger(version)||version<0){
-      throw fallo(400,"Actualice el movimiento.");
-    }
+    if(!Number.isSafeInteger(version)||version<0)throw fallo(400,"Actualice el movimiento.");
     const movimiento=await transaccionBancaria(async session=>{
       const m=await MovimientoBancario.findById(id).session(session);
       if(!m)throw fallo(404,"Movimiento no encontrado.");
       await obtenerCuentaBancaria(req,String(m.cuentaId),session);
-      if(m.estado!=="ACTIVO"||m.__v!==version){
-        throw fallo(409,"El movimiento cambió. Actualice la consulta.");
-      }
+      if(m.estado!=="ACTIVO"||m.__v!==version)throw fallo(409,"El movimiento cambió. Actualice la consulta.");
       const conciliado=await ConciliacionBancaria.exists({
-        movimientoId:m._id,
-        estado:"VIGENTE"
+        ...filtroMovimientosConciliacion([m._id]),estado:"VIGENTE"
       }).session(session);
-      if(conciliado){
-        throw fallo(409,"Primero debe revertir la conciliación vigente.");
-      }
+      if(conciliado)throw fallo(409,"Primero debe revertir la conciliación vigente.");
       m.estado="ANULADO";
       m.anuladoPor=req.usuarioCaja._id;
       m.fechaAnulacion=new Date();
@@ -435,12 +279,6 @@ export async function anularMovimientoBancario(req,res){
       await m.save({session});
       return m;
     });
-    return res.json({
-      ok:true,
-      movimiento,
-      mensaje:"Movimiento bancario anulado."
-    });
-  }catch(error){
-    return responderError(res,error);
-  }
+    return res.json({ok:true,movimiento,mensaje:"Movimiento bancario anulado."});
+  }catch(error){return responderError(res,error);}
 }
