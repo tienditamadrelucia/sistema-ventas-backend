@@ -58,6 +58,8 @@ const ConciliacionBancariaSchema=new Schema({
   sedeClasificacion:{type:String,enum:["",...SEDES_BANCARIAS],default:""},
   modo:{type:String,enum:["AUTOMATICA","MANUAL"],required:true},
   pagos:{type:[PagoConciliadoSchema],default:[]},
+  // CLAVES DE PAGOS CUYA REFERENCIA FUE VERIFICADA MANUALMENTE
+  referenciasVerificadas:{type:[String],default:[]},
   // IMPORTES EN UNIDADES ENTERAS DE LA MONEDA
   montoBancoUnidades:{type:Number,required:true,min:1,validate:importeEntero},
   montoSistemaUnidades:{type:Number,default:0,validate:importeEntero},
@@ -71,6 +73,11 @@ const ConciliacionBancariaSchema=new Schema({
   fechaReversion:{type:Date,default:null},
   motivoReversion:{type:String,default:"",trim:true,maxlength:1000}
 },{timestamps:true,optimisticConcurrency:true});
+// TOLERANCIA MANUAL: HASTA 99 CÉNTIMOS ÚNICAMENTE EN BOLÍVARES
+export function diferenciaCompatibleConciliacion(moneda,diferencia){
+  return Number.isSafeInteger(diferencia)&&(diferencia===0||
+    moneda==="BS"&&Math.abs(diferencia)<=99);
+}
 // VALIDAR VINCULACIÓN, IMPORTES Y TRAZABILIDAD
 ConciliacionBancariaSchema.pre("validate",function(){
   const pagos=this.pagos||[],claves=new Set();
@@ -86,9 +93,9 @@ ConciliacionBancariaSchema.pre("validate",function(){
       throw new Error("Revise los movimientos bancarios vinculados.");
     }
     if(movimientos.length>1&&(this.tipo!=="PAGOS"||this.modo!=="MANUAL"||
-      this.tipoMovimientoBanco!=="INGRESO"||pagos.length!==1||
-      this.comisionUnidades!==0||this.diferenciaUnidades!==0||!this.motivo)){
-      throw new Error("La agrupación requiere un único pago exacto y confirmación administrativa.");
+      this.tipoMovimientoBanco!=="INGRESO"||!pagos.length||
+      this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades)||!this.motivo)){
+      throw new Error("La agrupación requiere pagos compatibles, diferencia admisible y confirmación administrativa.");
     }
   }
   let total=0;
@@ -100,9 +107,15 @@ ConciliacionBancariaSchema.pre("validate",function(){
     claves.add(clave);
     total+=p.montoUnidades;
   }
+  const referencias=this.referenciasVerificadas||[];
+  if(new Set(referencias).size!==referencias.length||referencias.some(k=>!claves.has(k))||
+    referencias.length&&(this.tipo!=="PAGOS"||this.modo!=="MANUAL"||!this.motivo||
+    this.comisionUnidades!==0||!diferenciaCompatibleConciliacion(this.moneda,this.diferenciaUnidades))){
+    throw new Error("Revise la verificación manual de referencias.");
+  }
   if(!importeEntero(total))throw new Error("Total de pagos inválido.");
   if(this.tipo==="PAGOS"){
-    if(this.tipoMovimientoBanco!=="INGRESO"||!pagos.length||this.clasificacion||this.sedeClasificacion||
+    if(this.tipoMovimientoBanco!=="INGRESO"||!pagos.length||pagos.length>500||this.clasificacion||this.sedeClasificacion||
       total!==this.montoSistemaUnidades||this.comisionUnidades>total){
       throw new Error("Revise los pagos y la comisión.");
     }
