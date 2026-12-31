@@ -804,6 +804,28 @@ export async function listarPedidos(
     }];
   }
 
+// =====================================================
+// FILTRO POR LUGAR DE ENTREGA
+// =====================================================
+const lugarEntrega=textoPedido(req.query.lugarEntrega,50).toUpperCase();
+
+if(lugarEntrega){
+  if(!["RUBIO","SAN CRISTÓBAL"].includes(lugarEntrega)){
+    throw fallo(400,"Lugar de entrega inválido.");
+  }
+  if(lugarEntrega==="RUBIO"){
+    filtro.lugarEntrega="RUBIO";
+  }else{
+    filtro.$and=[...(filtro.$and||[]),{
+      $or:[
+        {lugarEntrega:"SAN CRISTÓBAL"},
+        {lugarEntrega:null},
+        {lugarEntrega:""}
+      ]
+    }];
+  }
+}
+
     // -----------------------------------------
     // FILTRO POR CATEGORÍA
     // -----------------------------------------
