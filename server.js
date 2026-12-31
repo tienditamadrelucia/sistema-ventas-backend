@@ -46,6 +46,8 @@ import {
 import documentosInventarioRoutes from "./routes/documentosInventario.js";
 import cierreInventarioRoutes from "./routes/cierreInventario.js";
 import pedidosRoutes from "./routes/rou_pedidos.js";
+import preventasRoutes from "./routes/rou_preventas.js";
+import enviosUnificadosRoutes from "./routes/rou_enviosUnificados.js";
 import conciliacionBancariaRoutes from "./routes/rou_conciliacionBancaria.js";
 
 const app = express();
@@ -216,6 +218,8 @@ app.use((req, res, next) => {
     app.use("/api/documentos-inventario", documentosInventarioRoutes);
     app.use("/api/cierre-inventario", cierreInventarioRoutes);    
     app.use("/api/pedidos", pedidosRoutes);
+    app.use("/api/preventas", preventasRoutes);
+    app.use("/api/envios-unificados",enviosUnificadosRoutes);
 
     // ⭐ 4. MANEJO GLOBAL DE ERRORES
     app.use((err, req, res, next) => {

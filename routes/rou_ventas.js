@@ -18,6 +18,7 @@ import {
   guardarOperacionCompleta
 } from "../controllers/operacionVenta.js";
 import { revisionDia } from "../utils/transaccionCaja.js";
+import { envolverVentaConPreventa } from "../utils/guardarVentaPreventa.js";
 import {
   soloAdministradorActividad,
   obtenerFlujoActividad
@@ -43,7 +44,7 @@ router.get(
 router.use(protegerVentas);
 router.post(
   "/operacion-completa",
-  guardarOperacionCompleta
+  envolverVentaConPreventa(guardarOperacionCompleta)
 );
 
 // =====================================================

@@ -1,3 +1,4 @@
+import {ENVIO_UNIFICADO} from "../utils/envioUnificadoInterno.js";
 import mongoose from "mongoose";
 
 import Pedido from "../models/Pedido.js";
@@ -286,7 +287,8 @@ function actualizarEstadoPedido(pedido) {
 // TRANSACCIONES DE PEDIDOS
 // =============================================
 
-async function transaccionPedido(operacion) {
+async function transaccionPedido(operacion,externa=null) {
+  if(externa)return operacion(externa);
 
   const session = await mongoose.startSession();
 
@@ -2212,7 +2214,7 @@ export async function despacharPedidoTiendita(
     // FOTOGRAFÍAS OBLIGATORIAS
     // -----------------------------------------
     const archivos = req.files || [];
-    if (!archivos.length) {
+    if (!archivos.length&&!req[ENVIO_UNIFICADO]?.fotografias?.length) {
       throw fallo(
         400,
         "Debe adjuntar al menos una fotografía " +
@@ -2225,7 +2227,7 @@ export async function despacharPedidoTiendita(
     // -----------------------------------------
     const existente =
       await obtenerPedidoInterno(
-        req.params.id
+        req.params.id,req[ENVIO_UNIFICADO]?.session
       );
     comprobarDespachoPedido(
       existente,
@@ -2239,7 +2241,7 @@ export async function despacharPedidoTiendita(
     // -----------------------------------------
     // ALMACENAR FOTOGRAFÍAS
     // -----------------------------------------
-    fotografias =
+    fotografias =req[ENVIO_UNIFICADO]?.fotografias||
       await guardarFotografiasPedido(
         archivos,
         "DESPACHO",
@@ -2335,6 +2337,7 @@ export async function despacharPedidoTiendita(
         const envio = new EnvioPedido({
 
           pedidoId: pedido._id,
+          ...(req[ENVIO_UNIFICADO]?{envioUnificadoId:req[ENVIO_UNIFICADO].id}:{}),
 
           numeroPedido: pedido.numero,
 
@@ -2429,7 +2432,7 @@ export async function despacharPedidoTiendita(
 
         };
 
-      }
+      },req[ENVIO_UNIFICADO]?.session
 
     );
 
@@ -2473,6 +2476,7 @@ export async function despacharPedidoTiendita(
     });
 
   } catch (error) {
+    if(req[ENVIO_UNIFICADO])throw error;
 
     const guardadoIncierto =
       error.hasErrorLabel?.(
@@ -3116,11 +3120,11 @@ export async function recibirDespachoTiendita(
 
     const pedidoInicial =
       await obtenerPedidoInterno(
-        req.params.id
+        req.params.id,req[ENVIO_UNIFICADO]?.session
       );
 
     const envioInicial =
-      await EnvioPedido.findById(envioId);
+      await EnvioPedido.findById(envioId).session(req[ENVIO_UNIFICADO]?.session||null);
 
     if (!envioInicial) {
 
@@ -3194,6 +3198,7 @@ export async function recibirDespachoTiendita(
 
         }
 
+        if(envio.envioUnificadoId&&String(envio.envioUnificadoId)!==String(req[ENVIO_UNIFICADO]?.id||""))throw fallo(409,"Reciba este despacho desde Recepción de mercancía (envío unificado).");
         comprobarRecepcionTiendita(
 
           pedido,
@@ -3373,7 +3378,7 @@ export async function recibirDespachoTiendita(
 
         };
 
-      }
+      },req[ENVIO_UNIFICADO]?.session
 
     );
 
@@ -3424,6 +3429,7 @@ export async function recibirDespachoTiendita(
     });
 
   } catch (error) {
+    if(req[ENVIO_UNIFICADO])throw error;
 
     const guardadoIncierto =
       error.hasErrorLabel?.(
@@ -4214,6 +4220,7 @@ export async function corregirFechasDespacho(req,res){
       const pedido=await obtenerPedidoInterno(req.params.id,session);
       const envio=await EnvioPedido.findById(envioId).session(session);
       if(!envio||String(envio.pedidoId)!==String(pedido._id))throw fallo(404,"Despacho no encontrado.");
+      if(envio.envioUnificadoId&&!envio.fechaRecepcion)throw fallo(409,"Este despacho está en tránsito dentro de una salida unificada; recíbalo antes de corregir su fecha.");
       if(pedido.estado==="CANCELADO"||envio.estado==="CANCELADO")throw fallo(409,"No puede corregir un despacho cancelado.");
       if(!Number.isSafeInteger(datos.version)||datos.version!==envio.__v)throw fallo(409,"El despacho cambió. Actualice la consulta.");
       const anteriorEnvio=envio.fechaEnvio;

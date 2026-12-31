@@ -185,6 +185,7 @@ detalleEnvioSchema.pre("validate", function () {
 // =====================================================
 const EnvioLoteSchema = new mongoose.Schema(
   {
+  envioUnificadoId:{type:mongoose.Schema.Types.ObjectId,ref:"EnvioUnificado",default:undefined},
     numeroEnvio: {
       type: String,
       required: true,

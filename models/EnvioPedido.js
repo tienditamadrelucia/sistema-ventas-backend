@@ -120,6 +120,7 @@ const ArticuloEnvioSchema = new Schema({
 // =============================================
 
 const EnvioPedidoSchema = new Schema({
+  envioUnificadoId:{type:mongoose.Schema.Types.ObjectId,ref:"EnvioUnificado",default:undefined},
 
   pedidoId: {
     type: Schema.Types.ObjectId,

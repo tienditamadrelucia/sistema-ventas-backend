@@ -1,3 +1,4 @@
+import {ENVIO_UNIFICADO} from "../utils/envioUnificadoInterno.js";
 import mongoose from "mongoose";
 import EnvioLote from "../models/EnvioLote.js";
 import LoteCrianza from "../models/LoteCrianza.js";
@@ -218,12 +219,12 @@ export async function registrarRecepcionEnvioLote(req, res) {
       );
     }
 
-    session = await mongoose.startSession();
+    session = req[ENVIO_UNIFICADO]?.session||await mongoose.startSession();
 
     let guardado;
     let repetida = false;
 
-    await session.withTransaction(async () => {
+    const ejecutar=async () => {
       repetida = false;
 
       let envio = await EnvioLote.findOne({
@@ -236,6 +237,7 @@ export async function registrarRecepcionEnvioLote(req, res) {
         throw fallo(404, "El envío no existe.");
       }
 
+      if(envio.envioUnificadoId&&String(envio.envioUnificadoId)!==String(req[ENVIO_UNIFICADO]?.id||""))throw fallo(409,"Reciba este lote desde Recepción de mercancía (envío unificado).");
       if (envio.estado !== "EN_TRANSITO") {
         if (
           envio.claveRecepcion !== datos.claveOperacion ||
@@ -536,7 +538,8 @@ export async function registrarRecepcionEnvioLote(req, res) {
 
       await envio.save({ session });
       guardado = envio;
-    });
+    };
+    if(req[ENVIO_UNIFICADO])await ejecutar();else await session.withTransaction(ejecutar);
 
     return res.json({
       ok: true,
@@ -549,6 +552,7 @@ export async function registrarRecepcionEnvioLote(req, res) {
       envio: guardado
     });
   } catch (error) {
+    if(req[ENVIO_UNIFICADO])throw error;
     console.error("Error recibiendo envío:", error);
 
     return res.status(error.estado || 500).json({
@@ -558,6 +562,6 @@ export async function registrarRecepcionEnvioLote(req, res) {
         : "No se pudo confirmar la recepción. Conserve la solicitud para reintentar."
     });
   } finally {
-    if (session) await session.endSession();
+    if (session&&!req[ENVIO_UNIFICADO]) await session.endSession();
   }
 }

@@ -36,6 +36,7 @@ const revisionSchema=new Schema({
   observacion:{type:String,trim:true,maxlength:2000,default:""}
 },{_id:false});
 const documentoSchema=new Schema({
+  envioUnificadoId:{type:mongoose.Schema.Types.ObjectId,ref:"EnvioUnificado",default:undefined},
   tipo:{type:String,enum:["ENTRADA","SALIDA"],required:true},
   referencia:{type:String,required:true,trim:true,immutable:true},
   fecha:{type:Date,required:true},

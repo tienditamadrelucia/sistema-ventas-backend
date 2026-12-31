@@ -1119,6 +1119,7 @@ export async function eliminarDocumento(
       req,
       session
     );
+  if(documento.envioUnificadoId)throw fallo(409,"Este documento pertenece a una salida unificada. No modifique sus movimientos por separado.");
 
     if(documento.tipo==="ENTRADA"){
   const automaticas=await Entrada.exists({
@@ -1386,6 +1387,7 @@ async function cambiarArticulo(
     req,
     session
   );
+  if(documento.envioUnificadoId)throw fallo(409,"Este documento pertenece a una salida unificada. No modifique sus movimientos por separado.");
 
   if(documento.tipo!=="ENTRADA"&&!["ADMINISTRADOR","SUPERVISOR"].includes(req.usuarioCaja?.rol)){
   throw fallo(403,"La corrección de salidas corresponde al administrador o al supervisor.");
@@ -1705,6 +1707,7 @@ export const eliminarArticulo = (
 
 export async function agregarArticulo(req,session){
   const documento=await cargarDocumentoParaCambiar(req,session);
+  if(documento.envioUnificadoId)throw fallo(409,"Este documento pertenece a una salida unificada. No modifique sus movimientos por separado.");
   if(documento.tipo!=="ENTRADA"){
     throw fallo(403,"Esta operación corresponde únicamente a entradas.");
   }

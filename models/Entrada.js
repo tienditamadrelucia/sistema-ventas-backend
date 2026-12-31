@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 const entradaSchema=new mongoose.Schema({
+  envioUnificadoId:{type:mongoose.Schema.Types.ObjectId,ref:"EnvioUnificado",default:undefined},
   fecha:{type:Date,required:true},
   categoria:{type:String},
   productoId:{type:mongoose.Schema.Types.ObjectId,ref:"Producto",required:true},

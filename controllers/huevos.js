@@ -1,3 +1,4 @@
+import {ENVIO_UNIFICADO} from "../utils/envioUnificadoInterno.js";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
 import {
@@ -1298,6 +1299,7 @@ export async function guardarMovimiento(req, session) {
       );
     }
 
+    if(mov.envioUnificadoId&&!mov.recepcion)throw fallo(409,"Este envío pertenece a una salida unificada pendiente. No puede modificarse por separado.");
     if (mov.__v !== body.versionEsperada) {
       throw fallo(
         409,
@@ -1337,6 +1339,7 @@ export async function guardarMovimiento(req, session) {
   } else {
     mov = new MovimientoHuevos({
       grupoId: grupo._id,
+      ...(req[ENVIO_UNIFICADO]?{envioUnificadoId:req[ENVIO_UNIFICADO].id}:{}),
       tipo,
       sede,
       usuario: req.usuarioCaja._id
@@ -1563,6 +1566,7 @@ export async function eliminarMovimiento(req, session) {
     );
   }
 
+  if(mov.envioUnificadoId)throw fallo(409,"Este envío pertenece a una salida unificada y no puede eliminarse por separado.");
   comprobarAcceso(req, mov.sede);
   if (mov.tipo !== "BAJA") {
     await comprobarFechaConciliacionHuevos(mov.sede, dia(mov.fecha), session);
@@ -1783,6 +1787,8 @@ export async function recibirHuevos(
   if (!mov || mov.tipo !== "ENVIO") {
     throw fallo(404, "Envío no encontrado.");
   }
+
+  if(mov.envioUnificadoId&&!corrigiendo&&String(mov.envioUnificadoId)!==String(req[ENVIO_UNIFICADO]?.id||""))throw fallo(409,"Reciba estos huevos desde Recepción de mercancía (envío unificado).");
 
   if (mov.recepcion && !corrigiendo) {
     throw fallo(

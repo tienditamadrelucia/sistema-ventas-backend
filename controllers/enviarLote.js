@@ -1,3 +1,4 @@
+import {ENVIO_UNIFICADO} from "../utils/envioUnificadoInterno.js";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
 import EnvioLote from "../models/EnvioLote.js";
@@ -135,12 +136,12 @@ export async function registrarEnvioLote(req, res) {
         .slice(0, 24)
     );
 
-    session = await mongoose.startSession();
+    session = req[ENVIO_UNIFICADO]?.session||await mongoose.startSession();
 
     let guardado;
     let repetida = false;
 
-    await session.withTransaction(async () => {
+    const ejecutar=async () => {
       repetida = false;
 
       const lote = await LoteCrianza.findOneAndUpdate(
@@ -376,6 +377,7 @@ export async function registrarEnvioLote(req, res) {
           {
             _id: envioId,
             numeroEnvio,
+            ...(req[ENVIO_UNIFICADO]?{envioUnificadoId:req[ENVIO_UNIFICADO].id}:{}),
             loteId: lote._id,
             origen: "MONASTERIO",
             destino: "TIENDITA",
@@ -399,7 +401,8 @@ export async function registrarEnvioLote(req, res) {
       });
 
       guardado = registros[0];
-    });
+    };
+    if(req[ENVIO_UNIFICADO])await ejecutar();else await session.withTransaction(ejecutar);
 
     return res.status(repetida ? 200 : 201).json({
       ok: true,
@@ -410,6 +413,7 @@ export async function registrarEnvioLote(req, res) {
       envio: guardado
     });
   } catch (error) {
+    if(req[ENVIO_UNIFICADO])throw error;
     console.error("Error registrando envío:", error);
 
     return res.status(error.estado || 500).json({
@@ -419,6 +423,6 @@ export async function registrarEnvioLote(req, res) {
         : "No se pudo confirmar el envío. Conserve la solicitud para reintentar."
     });
   } finally {
-    if (session) await session.endSession();
+    if (session&&!req[ENVIO_UNIFICADO]) await session.endSession();
   }
 }

@@ -118,6 +118,7 @@ const recepcionSchema = new Schema(
 // PRODUCCIÓN, BAJAS, CONSUMO, PÉRDIDAS Y ENVÍOS
 const movimientoSchema = new Schema(
   {
+  envioUnificadoId:{type:mongoose.Schema.Types.ObjectId,ref:"EnvioUnificado",default:undefined},
     grupoId: referencia("GrupoGallinas"),
     tipo: {
       type: String,
