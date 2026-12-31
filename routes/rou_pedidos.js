@@ -24,7 +24,7 @@ import {
   listarRegularizacionPedidos,
   buscarEntradasRegularizacion,
   regularizarEntradasPedido,
-  vincularFacturaPedido
+  vincularFacturaPedido, pedidoParaFacturar, consultarFacturaOrigen
 } from "../controllers/pedidos.js";
 
 const router=express.Router();
@@ -43,6 +43,8 @@ router.post("/:id/despachos/:envioId/regularizacion",regularizarEntradasPedido);
 
 // CONSULTA DE PEDIDOS
 router.get("/",listarPedidos);
+router.get("/para-facturar/:numero",pedidoParaFacturar);
+router.get("/factura-origen/:factura",consultarFacturaOrigen);
 router.get("/:id",consultarPedido);
 
 // REGISTRO Y MODIFICACIÓN

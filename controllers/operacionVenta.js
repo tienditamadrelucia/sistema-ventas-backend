@@ -467,7 +467,7 @@ export async function guardarOperacionCompleta(req, res) {
     if(venta&&await ventaVinculada(venta._id,session)){
       throw fallo(409,"La factura está vinculada a un pedido. Su corrección requiere revisión administrativa.");
     }
-    if(body.pedidoId&&venta){
+    if((body.pedidoId||body.items.some(i=>i?.pedidoId!=null))&&venta){
       throw fallo(409,"Vincule la factura existente desde Pedidos.");
     }
 
@@ -500,6 +500,7 @@ for (const anterior of renglonesAnterioresHuevos) {
 }
 
     const lineas = [];
+    const pedidosPorRenglon=new Map();
     let subtotal = 0;
 
     // VALIDAR Y PREPARAR CADA PRODUCTO
@@ -641,10 +642,16 @@ for (const anterior of renglonesAnterioresHuevos) {
         }
       }
 
+      const pedidoId=item.pedidoId??body.pedidoId??null;
+      if(pedidoId!==null&&(typeof pedidoId!=="string"||!/^[a-f\d]{24}$/i.test(pedidoId)||(body.pedidoId&&pedidoId!==body.pedidoId)))throw fallo(400,"Pedido inválido en el artículo.");
+      if(pedidoId&&(!Number.isSafeInteger(Math.round(cantidad*1e6))||Math.round(cantidad*1e6)/1e6!==cantidad))throw fallo(400,"La cantidad del pedido admite hasta seis decimales.");
+      const renglonId=new mongoose.Types.ObjectId();
+      if(pedidoId)pedidosPorRenglon.set(String(renglonId),pedidoId);
       lineas.push({
+  _id:renglonId,
   ...datosCosto,
 
-  descuentaInventario: body.pedidoId||body.sinPago||body.modoCredito
+  descuentaInventario: pedidoId||body.sinPago||body.modoCredito
     ? false
     : (
         entregasAnteriores.get(
@@ -1014,12 +1021,19 @@ if(existente){
 }
 
     // GUARDAR PRODUCTOS, COSTOS Y ASIGNACIONES DE HUEVOS
+    const selecciones=new Map();
     for (const linea of lineas) {
-      await new Vendidos({
+      const guardado=await new Vendidos({
         ...linea,
         factura
       }).save({ session });
+      const pedidoId=pedidosPorRenglon.get(String(guardado._id));
+      if(pedidoId){
+        if(!selecciones.has(pedidoId))selecciones.set(pedidoId,new Map());
+        selecciones.get(pedidoId).set(String(guardado._id),guardado.cantidad);
+      }
     }
+    if([...selecciones.values()].reduce((n,m)=>n+m.size,0)!==pedidosPorRenglon.size)throw fallo(409,"No se pudieron identificar los artículos de los pedidos.");
 
     if(venta.origenCredito){
   const credito=await actualizarEstadoCredito(
@@ -1035,22 +1049,18 @@ if(existente){
 let facturacion=null;
 let versionConfirmada=venta.__v||0;
 
-if(body.pedidoId){
-  const ventaConfirmada=await Ventas.findById(venta._id)
-    .session(session).lean();
-  if(!ventaConfirmada){
-    throw fallo(409,"No se pudo confirmar la factura.");
+if(selecciones.size){
+  const resultados=[];
+  for(const [pedidoId,seleccion] of selecciones){
+    const ventaConfirmada=await Ventas.findById(venta._id).session(session).lean();
+    if(!ventaConfirmada)throw fallo(409,"No se pudo confirmar la factura.");
+    resultados.push({pedidoId,facturacion:await vincularVentaPedido({
+      pedidoId,venta:ventaConfirmada,req,session,nueva:true,seleccion
+    })});
   }
-  facturacion=await vincularVentaPedido({
-    pedidoId:body.pedidoId,
-    venta:ventaConfirmada,
-    req,
-    session,
-    nueva:true
-  });
+  facturacion=resultados.length===1?resultados[0].facturacion:resultados;
 }
-
-if(venta.origenCredito||body.pedidoId){
+if(venta.origenCredito||selecciones.size){
   const confirmada=await Ventas.findById(venta._id)
     .select("__v").session(session).lean();
   if(!confirmada){

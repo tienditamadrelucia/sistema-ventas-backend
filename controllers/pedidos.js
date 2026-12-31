@@ -37,7 +37,7 @@ import {
   facturacionPedido,
   facturacionPedidos,
   vincularVentaPedido,
-  aplicarEntregasFacturadas
+  aplicarEntregasFacturadas, opcionesFacturaOrigen, asociarFacturaOrigen
 } from "../utils/facturacionPedidos.js";
 import {buscarVentaCredito} from "../utils/saldoCredito.js";
 import {
@@ -688,11 +688,26 @@ export async function crearPedido(req, res) {
     if (fechaEntrega.getTime() <= Date.now()) {
       throw fallo(400, "La fecha y hora de entrega deben ser posteriores al momento actual.");
     }
+    const origen=datos.facturaOrigen;
+    let idSolicitud=null,firmaSolicitud=null;
+    if(origen!=null){
+      if(!origen||typeof origen!=="object"||typeof origen.solicitudId!=="string"||!/^[a-f\d-]{36}$/i.test(origen.solicitudId))throw fallo(400,"Solicitud de pedido desde factura inválida.");
+      idSolicitud=new mongoose.Types.ObjectId(createHash("sha256").update(String(req.usuarioCaja._id)+":"+origen.solicitudId).digest("hex").slice(0,24));
+      firmaSolicitud=createHash("sha256").update(JSON.stringify(datos)).digest("hex");
+    }
     const pedido = await transaccionPedido(async session => {
+      if(idSolicitud){
+        const previo=await Pedido.findById(idSolicitud).session(session).lean();
+        if(previo){
+          if(previo.revision!==1||previo.estado!=="SIN_ENVIAR"||previo.historial?.[0]?.cambios?.firmaFacturaOrigen!==firmaSolicitud)throw fallo(409,"Esta solicitud ya creó un pedido. Consulte el pedido "+previo.numero+".");
+          return previo;
+        }
+      }
       const datosCliente = await prepararClientePedido(datos, session);
       const articulos = await prepararArticulosPedido(datos.articulos,session,sede);
       const numero = await siguienteNumeroPedido(session);
       const nuevoPedido = new Pedido({
+        ...(idSolicitud?{_id:idSolicitud}:{}),
         numero,
         sedeOrigen: sede,
         sedePreparacion: MONASTERIO,
@@ -719,9 +734,17 @@ export async function crearPedido(req, res) {
         responsable,
         estadoAnterior: "",
         estadoNuevo: "SIN_ENVIAR",
-        observaciones: `Pedido registrado en ${sede}. Entrega en ${lugarEntrega}.`
+        observaciones: `Pedido registrado en ${sede}. Entrega en ${lugarEntrega}.`,
+        ...(origen?{cambios:{firmaFacturaOrigen: firmaSolicitud,facturaOrigen:origen.factura}}:{})
       });
       await nuevoPedido.save({ session });
+      if(origen){
+        const sedeFactura=entregaDirectaRubio(nuevoPedido)?MONASTERIO:TIENDITA;
+        if(sedeFactura!==sede)throw fallo(409,"El lugar de entrega no corresponde a la sede de la factura.");
+        const venta=await buscarVentaCredito(Number(origen.factura),sede,session,{obligatoria:true});
+        await asociarFacturaOrigen({pedido:nuevoPedido,venta,origen,req,session});
+        return await Pedido.findById(nuevoPedido._id).session(session).lean();
+      }
       return nuevoPedido.toObject();
     });
     return res.status(201).json({
@@ -4844,4 +4867,32 @@ export async function regularizarEntradasPedido(req,res){
   }catch(error){
     return responderErrorPedido(res,error);
   }
+}
+// BÚSQUEDA DIRECTA POR NÚMERO PARA FACTURAR
+export async function pedidoParaFacturar(req,res){
+  try{
+    const sede=sedeOperacionPedido(req);
+    const texto=String(req.params.numero||"").trim();
+    if(!/^(?:PED-)?\d+$/i.test(texto))throw fallo(400,"Ingrese un número de pedido válido.");
+    const numero=Number(texto.replace(/^PED-/i,""));
+    if(!Number.isSafeInteger(numero)||numero<=0)throw fallo(400,"Número de pedido inválido.");
+    const p=await Pedido.findOne({numero,estado:{$ne:"CANCELADO"}}).lean();
+    if(!p||(entregaDirectaRubio(p)?MONASTERIO:TIENDITA)!==sede)
+      throw fallo(404,"No se encontró un pedido disponible para facturar en esta sede.");
+    if(sede===MONASTERIO&&p.sedeOrigen!==MONASTERIO&&!p.fechaEnvioMonasterio)
+      throw fallo(404,"El pedido aún no está disponible en el Monasterio.");
+    const f=await facturacionPedido(p);
+    return res.json({ok:true,pedido:{id:String(p._id),numero:formatoNumeroPedido(p.numero),cliente:p.cliente,
+      clienteId:p.clienteId||null,sede,pendientes:f.pendientesFacturar,facturas:f.facturas}});
+  }catch(error){return responderErrorPedido(res,error);}
+}
+
+// BÚSQUEDA DIRECTA POR FACTURA PARA CREAR PEDIDO
+export async function consultarFacturaOrigen(req,res){
+  try{
+    const sede=sedeOperacionPedido(req);
+    const venta=await buscarVentaCredito(Number(req.params.factura),sede,null,{obligatoria:true});
+    const origen=await opcionesFacturaOrigen(venta,sede,null,req);
+    return res.json({ok:true,origen});
+  }catch(error){return responderErrorPedido(res,error);}
 }

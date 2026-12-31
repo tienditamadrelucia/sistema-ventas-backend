@@ -323,7 +323,7 @@ export async function aplicarEntregasFacturadas(p,req,session){
 // DISTRIBUIR LA FACTURA SIN SUPERAR LOS SALDOS DE CADA PARTE
 // =========================================================
 export function distribuirFacturaPedido(
-  vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva=false
+  vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva=false,seleccion=null
 ){
   const usadoPedido=new Map();
   const usadoFactura=new Map();
@@ -352,6 +352,8 @@ export function distribuirFacturaPedido(
   }
 
   const lineas=[],restantes=[];
+  if(seleccion&&(!nueva||!(seleccion instanceof Map)||!seleccion.size))throw fallo(400,"Selección de artículos inválida.");
+  if(seleccion&&[...seleccion.keys()].some(k=>!porRenglon.has(k)))throw fallo(409,"Un artículo seleccionado no pertenece a la factura.");
 
   for(const l of vendidos){
     const k=id(l.productoId);
@@ -363,6 +365,10 @@ export function distribuirFacturaPedido(
       throw fallo(409,"La factura tiene cantidades inconsistentes.");
     }
 
+    // Las otras filas pueden ser ventas directas u otros pedidos.
+    if(seleccion&&!seleccion.has(r))continue;
+    const objetivo=seleccion?seleccion.get(r):total;
+    if(seleccion&&(!Number.isFinite(objetivo)||objetivo<=0||objetivo>disponible))throw fallo(409,"La cantidad disponible de la factura cambió.");
     // PERMITIR FACTURACIÓN ANTES DE LA ENTREGA
     if(nueva&&l.descuentaInventario!==false){
       throw fallo(409,
@@ -372,9 +378,9 @@ export function distribuirFacturaPedido(
 
     const max=solicitado.get(k)||0;
     const pendiente=cantidad(Math.max(0,max-(usadoPedido.get(k)||0)));
-    const n=cantidad(Math.min(disponible,pendiente));
+    const n=cantidad(Math.min(disponible,pendiente,seleccion?objetivo:Infinity));
 
-    if(nueva&&n!==total){
+    if(nueva&&n!==objetivo){
       throw fallo(409,
         "La nueva factura contiene productos o cantidades que exceden lo pendiente de facturar del pedido."
       );
@@ -413,7 +419,7 @@ export function distribuirFacturaPedido(
 // =========================================================
 export async function vincularVentaPedido({
   pedidoId,venta,req,session,nueva=false,vistaPrevia=false,
-  confirmacion=null,permitirPagoTercero=false,motivoTercero=null
+  confirmacion=null,permitirPagoTercero=false,motivoTercero=null,seleccion=null
 }){
   if(!session?.inTransaction()){
     throw fallo(500,"Falta la transacción de facturación.");
@@ -520,7 +526,7 @@ export async function vincularVentaPedido({
     .find({pedidoId:p._id},{session}).toArray();
 
   const {lineas,restantes}=distribuirFacturaPedido(
-    vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva
+    vendidos,solicitado,entregado,anteriores,otrosVinculos,nueva,seleccion
   );
 
   // =========================================================
@@ -732,4 +738,125 @@ export async function incidenciasEntregasCierre(sede,inicio,fin,session){
     }
   }
   return incidencias;
+}
+// =========================================================
+// FACTURA EXISTENTE COMO ORIGEN DE UN PEDIDO NUEVO
+// =========================================================
+export async function opcionesFacturaOrigen(venta,sede,session=null,req=null){
+  if(!venta||!["CONTADO","CREDITO"].includes(venta.estado)||(venta.sede||"TIENDITA")!==sede)
+    throw fallo(409,"La factura no corresponde a una venta de esta sede.");
+  const cliente=await Cliente.findOne({identificacion:venta.cliente})
+    .select("_id identificacion nombreCompleto telefono direccion").session(session).lean();
+  if(!cliente)throw fallo(409,"El cliente de la factura no está registrado.");
+  const vendidos=await Vendidos.find({factura:venta.factura,...sedeCredito(sede)}).sort({_id:1}).session(session).lean();
+  const vinculos=await coleccion().find(filtroVentaVinculos(venta._id),{session}).toArray();
+  const usados=new Map(),porRenglon=new Map(vendidos.map(l=>[id(l._id),l]));
+  for(const v of vinculos)for(const l of v.lineas||[]){
+    const original=porRenglon.get(id(l.vendidoId));
+    if(!original||id(original.productoId)!==id(l.productoId)||!Number.isFinite(l.cantidad)||l.cantidad<=0)
+      throw fallo(409,"La factura tiene vinculaciones inconsistentes.");
+    agregar(usados,id(l.vendidoId),l.cantidad);
+  }
+  const filas=[];
+  for(const l of vendidos){
+    const usado=usados.get(id(l._id))||0;
+    const disponible=cantidad(l.cantidad-usado);
+    if(!Number.isFinite(l.cantidad)||l.cantidad<=0||disponible<0)
+      throw fallo(409,"La factura tiene cantidades inconsistentes.");
+    const producto=await Producto.findOne({_id:l.productoId,...filtroSedeStock(sede)})
+      .select("codigo descripcion medida disponibleParaPedidos categoriaPedido tipoFormularioPedido").session(session).lean();
+    let motivo="";
+    if(!disponible)motivo="Ya vinculado en su totalidad.";
+    else if(!producto?.disponibleParaPedidos)motivo="No está habilitado para pedidos.";
+    else if(l.loteId||l.presentacionProduccion||l.cantidadPresentaciones!=null||l.huevosUnidades!=null||l.fechaVentaHuevos||l.asignacionesHuevos?.length)
+      motivo="Debe utilizar el control especial de huevos o pollos.";
+    else if(l.entregasPedido?.length)motivo="La fila ya registra entregas físicas; requiere revisión.";
+    else if(l.descuentaInventario!==false&&(venta.cierre==="S"||venta.estado!=="CONTADO"))
+      motivo="Descuento histórico en factura cerrada o crédito: requiere revisión administrativa.";
+    else if(l.descuentaInventario!==false&&req&&req.usuarioCaja?.rol!=="ADMINISTRADOR"&&new Date(venta.fecha).toISOString().slice(0,10)!==diaEntrega(new Date()))
+      motivo="Descuento anticipado de otro día; requiere autorización administrativa.";
+    else if(l.descuentaInventario!==false&&usado>0)motivo="La fila ya está parcialmente vinculada; requiere revisión administrativa.";
+    else{
+      try{await productoNormal(l.productoId,sede,session);}
+      catch(error){if(!error.estado||error.estado>=500)throw error;motivo=error.message;}
+    }
+    filas.push({
+      vendidoId:id(l._id),productoId:id(l.productoId),codigo:producto?.codigo,
+      descripcion:producto?.descripcion||id(l.productoId),medida:producto?.medida||"",
+      categoria:producto?.categoriaPedido,tipoFormulario:producto?.tipoFormularioPedido||"GENERAL",
+      cantidad:l.cantidad,disponible,asignado:usado,precio:l.precio,descontado:l.descuentaInventario!==false,
+      motivo
+    });
+  }
+  return {ventaId:id(venta._id),factura:venta.factura,version:venta.__v||0,sede,cliente,filas};
+}
+
+export async function asociarFacturaOrigen({pedido,venta,origen,req,session}){
+  const sede=entregaDirectaRubio(pedido)?"MONASTERIO":"TIENDITA";
+  if(!session?.inTransaction())throw fallo(500,"Falta la transacción del pedido.");
+  if(origen.confirmarPendiente!==true)throw fallo(400,"Confirme que los artículos seleccionados aún no han sido entregados.");
+  if(id(venta._id)!==origen.ventaId||(venta.__v||0)!==origen.version)
+    throw fallo(409,"La factura cambió. Consulte sus artículos nuevamente.");
+  const opciones=await opcionesFacturaOrigen(venta,sede,session,req);
+  if(id(pedido.clienteId)!==id(opciones.cliente._id))throw fallo(409,"El cliente debe coincidir con la factura.");
+  if(!Array.isArray(origen.asignaciones)||!origen.asignaciones.length||origen.asignaciones.length>100)
+    throw fallo(400,"Seleccione los artículos de la factura.");
+  const solicitados=new Map(),seleccion=new Map(),vistos=new Set();
+  const porId=new Map(opciones.filas.map(f=>[f.vendidoId,f]));
+  const {solicitado}=cantidadesPedido(pedido);
+  let alteraStock=false;
+  for(const a of origen.asignaciones){
+    const f=porId.get(a?.vendidoId),n=a?.cantidad;
+    if(!f||f.motivo||vistos.has(a.vendidoId)||typeof n!=="number"||!Number.isSafeInteger(Math.round(n*1e6))||n<=0||cantidad(n)!==n||n>f.disponible)
+      throw fallo(409,"Una cantidad seleccionada ya no está disponible o necesita revisión.");
+    vistos.add(a.vendidoId);
+    agregar(solicitados,f.productoId,n);
+    if(f.descontado)alteraStock=true;
+  }
+  for(const [k,n] of solicitados)if(n>(solicitado.get(k)||0))throw fallo(409,"Las cantidades seleccionadas no corresponden a los artículos del pedido.");
+  // Toda modificación del inventario histórico requiere un período y una caja abiertos.
+  if(alteraStock){
+    if(venta.cierre==="S")throw fallo(409,"La factura está cerrada.");
+    await tocarDias([{fecha:venta.fecha,sede}],session);
+    await comprobarPeriodoTrasladado(venta.fecha,sede,session);
+    await comprobarAbierta(venta.fecha,sede,session);
+  }
+  const bloqueo=await Venta.collection.updateOne({_id:venta._id,...(venta.__v==null?{__v:{$exists:false}}:{__v:venta.__v})},{$inc:{__v:1}},{session});
+  if(bloqueo.matchedCount!==1)throw fallo(409,"La factura cambió. Consulte nuevamente.");
+  for(const a of origen.asignaciones){
+    const f=porId.get(a.vendidoId),n=a.cantidad;
+    if(!f.descontado){seleccion.set(a.vendidoId,n);continue;}
+    const producto=await productoNormal(f.productoId,sede,session);
+    // No modificar movimientos anteriores a una base de inventario posterior.
+    const saldo=await saldoInventario(producto,sede,session);
+    if(saldo.stockReal===null||(saldo.fechaBase&&saldo.fechaBase>venta.fecha))
+      throw fallo(409,"Existe una base de inventario posterior o un saldo sin verificar. Requiere conciliación administrativa.");
+    const lock=await Producto.updateOne({_id:producto._id},{$inc:{__v:1}},{session});
+    if(lock.matchedCount!==1)throw fallo(409,"El producto cambió durante la operación.");
+    const vendido=await Vendidos.findById(a.vendidoId).session(session);
+    if(!vendido||vendido.descuentaInventario===false||vendido.entregasPedido?.length||vendido.cantidad!==f.cantidad)
+      throw fallo(409,"El detalle de la factura cambió.");
+    if(n===f.cantidad){
+      vendido.descuentaInventario=false;
+      await vendido.save({session});
+      seleccion.set(a.vendidoId,n);
+    }else{
+      // Dividir sólo la fila sin vínculos, conservando el importe y la participación.
+      const original=vendido.toObject();
+      const total=Number(original.total),participacion=Number(original.montoParticipacion||0);
+      if(!Number.isFinite(total)||!Number.isFinite(participacion)||total<0||participacion<0)
+        throw fallo(409,"Importes históricos inválidos. Revise la factura.");
+      const totalParte=total*n/f.cantidad;
+      const participacionParte=Math.min(participacion,Math.round(participacion*n/f.cantidad*100)/100);
+      const { _id,__v,updatedAt, ...copia }=original;
+      vendido.cantidad=cantidad(f.cantidad-n);
+      vendido.total=total-totalParte;
+      vendido.montoParticipacion=participacion-participacionParte;
+      await vendido.save({session});
+      const parte=await new Vendidos({...copia,cantidad:n,total:totalParte,
+        montoParticipacion:participacionParte,descuentaInventario:false}).save({session});
+      seleccion.set(id(parte._id),n);
+    }
+  }
+  await vincularVentaPedido({pedidoId:pedido._id,venta,req,session,nueva:true,seleccion});
 }
