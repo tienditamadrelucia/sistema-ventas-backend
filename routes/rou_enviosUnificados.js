@@ -131,12 +131,45 @@ router.get("/opciones",async(req,res)=>{
   }catch(e){return err(res,e);}
 });
 
+// CATÁLOGO REAL DE RECEPCIÓN Y ÚLTIMAS EQUIVALENCIAS CONFIRMADAS.
+router.get("/catalogo-recepcion",async(req,res)=>{
+  try{
+    comprobarAcceso(req,T);
+    const control=await controlados(null);
+    const catalogo=await Producto.find(filtroSede(T)).select(camposProducto).sort({descripcion:1}).lean();
+    const productos=catalogo.filter(p=>!especial(p,control));
+    const [categorias,actividades]=await Promise.all([
+      Categoria.find({}).sort({descripcion:1}).lean(),Actividad.find({activa:true}).sort({descripcion:1}).lean()
+    ]);
+    const sugerencias={};
+    if(req.query.envioId){
+      const e=await EnvioUnificado.findById(id(req.query.envioId)).select("otros").lean();
+      if(!e)throw fallo(404,"Envío no encontrado.");
+      const ids=e.otros.filter(a=>a.catalogoOrigen===true).map(a=>a.productoId);
+      if(ids.length){
+        const anteriores=await EnvioUnificado.aggregate([
+          {$match:{estado:"RECIBIDO", "otros.productoId":{$in:ids}}},
+          {$unwind:"$otros"},
+          {$match:{"otros.catalogoOrigen":true,"otros.productoId":{$in:ids},"otros.destinos.0":{$exists:true}}},
+          {$sort:{fechaRecepcion:-1,_id:-1}},
+          {$group:{_id:"$otros.productoId",destinos:{$first:"$otros.destinos"}}}
+        ]);
+        const vigentes=new Set(productos.map(p=>String(p._id)));
+        for(const a of anteriores)sugerencias[String(a._id)]=a.destinos.map(d=>String(d.productoId)).filter(x=>vigentes.has(x));
+      }
+    }
+    return res.json({ok:true,productos,pollos:catalogo.filter(p=>p.origen==="PRODUCCION_MONASTERIO"),categorias,actividades,sugerencias});
+  }catch(e){return err(res,e);}
+});
+
 // ALTA DE PRODUCTO ORDINARIO DE PRODUCCIÓN, SIN INVENTAR EXISTENCIAS.
 router.post("/productos",async(req,res)=>{
   try{
-    comprobarAcceso(req,M);
-    const b=req.body||{},descripcion=txt(b.descripcion,160).toUpperCase().replace(/\s+/g," "),categoria=txt(b.categoria,30),medida=norma(txt(b.medida,30));
-    const venta=cantidad(b.venta),actividadProductiva=id(b.actividadProductiva);
+    const b=req.body||{},sede=b.sede;
+    if(![M,T].includes(sede))throw fallo(409,"Actualice la aplicación para crear el producto en la sede correcta.");
+    comprobarAcceso(req,sede);
+    const descripcion=txt(b.descripcion,160).toUpperCase().replace(/\s+/g," "),categoria=txt(b.categoria,30),medida=norma(txt(b.medida,30));
+    const venta=cantidad(b.venta,sede===M),actividadProductiva=id(b.actividadProductiva);
     if(!descripcion||!categoria||!["UNIDAD","KILO","LITRO","METRO","GRAMO","PAQUETE","PAR","CAJA","DOCENA"].includes(medida))throw fallo(400,"Complete descripción, categoría, unidad y precio.");
     if(b.generaParticipacion!==true&&b.generaParticipacion!==false)throw fallo(400,"Indique si genera participación.");
     const genera=b.generaParticipacion;
@@ -147,12 +180,12 @@ router.post("/productos",async(req,res)=>{
       if(control.nombres.has(norma(descripcion)))throw fallo(409,"Ese producto tiene control especial. Utilice su módulo.");
       if(!await Categoria.exists({codigo:categoria}).session(session)||!await Actividad.exists({_id:actividadProductiva,activa:true}).session(session))throw fallo(400,"Seleccione una categoría y actividad vigentes.");
       // La escritura de un contador coordina las altas simultáneas de este módulo.
-      await mongoose.connection.db.collection("contadoresDocumentosInventario").updateOne({_id:"PRODUCTOS_UNIFICADO_TIENDITA"},{$inc:{numero:1}},{upsert:true,session});
-      const existentes=await Producto.find(filtroSede(T)).select("codigo descripcion").sort({codigo:-1}).session(session).lean();
+      await mongoose.connection.db.collection("contadoresDocumentosInventario").updateOne({_id:"PRODUCTOS_UNIFICADO_"+sede},{$inc:{numero:1}},{upsert:true,session});
+      const existentes=await Producto.find(filtroSede(sede)).select("codigo descripcion").sort({codigo:-1}).session(session).lean();
       if(existentes.some(p=>norma(p.descripcion)===norma(descripcion)))throw fallo(409,"El producto ya existe. Búsquelo en el catálogo.");
       const codigo=Number(existentes[0]?.codigo||0)+1;
       if(!Number.isSafeInteger(codigo)||codigo<=0)throw fallo(409,"No se pudo asignar el código.");
-      const p=new Producto({codigo,sede:T,descripcion,categoria,medida,venta,stock:0,costo:0,fechaIngreso:fechaDia(fechaHoy()),origen:"PRODUCCION_MONASTERIO",
+      const p=new Producto({codigo,sede,descripcion,categoria,medida,venta,stock:0,costo:0,fechaIngreso:fechaDia(fechaHoy()),origen:"PRODUCCION_MONASTERIO",
         actividadProductiva,generaParticipacion:genera,beneficiarioParticipacion:genera?M:"NINGUNO",tipoParticipacion:tipo,valorParticipacion:valor,disponibleParaPedidos:false});
       await p.save({session});return p;
     });
@@ -186,11 +219,17 @@ function normalizarSalida(b){
   const pedidos=unicos(lista(b.pedidos,15).map(p=>({id:id(p.id),version:rev(p.version),articulos:unicos(lista(p.articulos).map(a=>({articuloId:id(a.articuloId),cantidad:cantidad(a.cantidad),observaciones:txt(a.observaciones,1000)})),a=>a.articuloId)})),p=>p.id);
   const huevos=unicos(lista(b.huevos,30).map(h=>({grupoId:id(h.grupoId),unidades:entero(h.unidades)})),h=>h.grupoId);
   const pollos=unicos(lista(b.pollos,15).map(l=>({loteId:id(l.loteId),detalles:unicos(lista(l.detalles,7).map(a=>({productoId:id(a.productoId),pesoKg:cantidad(a.pesoKg,false,3),cantidadPresentaciones:a.cantidadPresentaciones==null?null:entero(a.cantidadPresentaciones)})),a=>a.productoId)})),l=>l.loteId);
-  const otros=unicos(lista(b.otros,100).map(a=>({productoId:id(a.productoId),cantidad:cantidad(a.cantidad),origenId:a.origenId?id(a.origenId):null})),a=>a.productoId);
+  const otros=unicos(lista(b.otros,100).map(a=>{
+    if(a.catalogoOrigen===true){
+      if(!["EXISTENCIAS","PRODUCCION_DIRECTA"].includes(a.modoOrigen)||a.origenId)throw fallo(400,"Seleccione el origen del artículo del Monasterio.");
+      return {productoId:id(a.productoId),cantidad:cantidad(a.cantidad),catalogoOrigen:true,modoOrigen:a.modoOrigen};
+    }
+    return {productoId:id(a.productoId),cantidad:cantidad(a.cantidad),origenId:a.origenId?id(a.origenId):null};
+  }),a=>a.productoId);
   if(huevos.some(h=>h.unidades%15!==0))throw fallo(400,"Los huevos deben enviarse en múltiplos de 15.");
   if(!pedidos.length&&!huevos.length&&!pollos.length&&!otros.length)throw fallo(400,"Agregue artículos al envío.");
   if(pedidos.some(p=>!p.articulos.length)||pollos.some(l=>!l.detalles.length))throw fallo(400,"Complete los artículos de cada pedido o lote.");
-  unicos(otros.filter(a=>a.origenId),a=>a.origenId);
+  unicos(otros.filter(a=>a.origenId||a.catalogoOrigen),a=>a.origenId||a.productoId);
   return {pedidos,huevos,pollos,otros,observaciones:txt(b.observaciones)};
 }
 
@@ -207,6 +246,7 @@ router.post("/",(req,res,next)=>{try{comprobarAcceso(req,M);next();}catch(e){ret
     envioId=new mongoose.Types.ObjectId(hash("envio-unificado:"+req.usuarioCaja._id+":"+solicitud).slice(0,24));
     const anterior=await EnvioUnificado.findById(envioId).select("+huella").lean();
     if(anterior){if(anterior.huella!==huella)throw fallo(409,"La solicitud ya fue utilizada con otros datos.");return res.json({ok:true,repetida:true,envio:publico(anterior)});}
+    if(datos.otros.some(a=>a.catalogoOrigen!==true))throw fallo(409,"Actualice la aplicación antes de enviar artículos: ahora se utiliza el catálogo del Monasterio.");
     // Fotos separadas por pedido, fuera de la transacción para no duplicarlas en los reintentos.
     const responsable=responsablePedido(req,M);
     for(const p of datos.pedidos)fotosPorPedido.set(p.id,await guardarFotografiasPedido(req.files,"DESPACHO",responsable));
@@ -233,28 +273,22 @@ router.post("/",(req,res,next)=>{try{comprobarAcceso(req,M);next();}catch(e){ret
         pollos.push({id:e._id,loteId:l.loteId,nombre:lote?.nombre||e.numeroEnvio,numeroEnvio:e.numeroEnvio,version:e.__v,detalles:e.detalles.map(a=>({productoOrigenId:a.productoOrigenId,codigoOrigen:a.codigoOrigen,descripcionOrigen:a.descripcionOrigen,presentacion:a.presentacion,pesoEnviadoKg:a.pesoEnviadoKg,presentacionesEnviadas:a.presentacionesEnviadas}))});
       }
       for(const a of datos.otros){
-        const p=await productoValido(a.productoId,T,control,session);
-        if(norma(p.medida)==="UNIDAD"&&!Number.isInteger(a.cantidad))throw fallo(400,"Indique unidades enteras de "+p.descripcion+".");
-        let origen=null,salidaId=null;
-        if(a.origenId){
-          origen=await productoValido(a.origenId,M,control,session);
-          if(norma(origen.descripcion)!==norma(p.descripcion)||norma(origen.medida)!==norma(p.medida)||origen.origen!==p.origen)throw fallo(409,"Los productos de origen y destino deben corresponder.");
-          await Producto.updateOne({_id:origen._id},{$inc:{__v:1}},{session});
-          await comprobarDescuentoRetroactivo(origen,M,fechaDia(dia),a.cantidad,session);
-          const s=new Salida({fecha:fechaDia(dia),sede:M,productoId:origen._id,codigo:origen.codigo,categoria:origen.categoria||"",cantidad:a.cantidad,observacion:"ENVÍO A TIENDITA",envioUnificadoId:envioId});
-          await s.save({session});salidaId=s._id;
-          salidas.push({productoId:origen._id,codigo:origen.codigo,descripcion:origen.descripcion,categoria:origen.categoria||"",unidad:origen.medida,cantidad:a.cantidad,salidaId});
-        }else{
-          if(p.origen!=="PRODUCCION_MONASTERIO")throw fallo(409,"Los productos comprados requieren seleccionar las existencias de origen.");
-          // Si existe producto equivalente en el Monasterio, exigir salida real, no una producción ficticia.
-          const similares=await Producto.find({sede:M}).session(session).lean();
-          for(const x of similares.filter(x=>norma(x.descripcion)===norma(p.descripcion)&&norma(x.medida)===norma(p.medida))){
-            await Producto.updateOne({_id:x._id},{$inc:{__v:1}},{session});
-            const saldo=await saldoInventario(x,M,session);
-            if(saldo.stockReal===null||saldo.stockReal>0)throw fallo(409,"El producto "+p.descripcion+" tiene existencias o saldo por revisar en Monasterio. Seleccione el origen de existencias.");
+          const p=await productoValido(a.productoId,M,control,session);
+          if(norma(p.medida)==="UNIDAD"&&!Number.isInteger(a.cantidad))throw fallo(400,"Indique unidades enteras de "+p.descripcion+".");
+          if(!p.medida)throw fallo(409,"El producto "+p.descripcion+" no tiene unidad de medida.");
+          await Producto.updateOne({_id:p._id},{$inc:{__v:1}},{session});
+          let salidaId=null;
+          if(a.modoOrigen==="EXISTENCIAS"){
+            await comprobarDescuentoRetroactivo(p,M,fechaDia(dia),a.cantidad,session);
+            const s=new Salida({fecha:fechaDia(dia),sede:M,productoId:p._id,codigo:p.codigo,categoria:p.categoria||"",cantidad:a.cantidad,observacion:"ENVÍO A TIENDITA",envioUnificadoId:envioId});
+            await s.save({session});salidaId=s._id;
+            salidas.push({productoId:p._id,codigo:p.codigo,descripcion:p.descripcion,categoria:p.categoria||"",unidad:p.medida,cantidad:a.cantidad,salidaId});
+          }else{
+            if(p.origen!=="PRODUCCION_MONASTERIO")throw fallo(409,"Sólo la producción propia puede enviarse directamente.");
+            const saldo=await saldoInventario(p,M,session);
+            if(!Number.isFinite(saldo.stockReal)||Math.abs(saldo.stockReal)>0.000001)throw fallo(409,"El saldo de "+p.descripcion+" no está en cero. Traslade existencias o revise el inventario antes de enviar producción directa.");
           }
-        }
-        otros.push({...ficha(p),precioCompra:origen?Number(origen.costo||0):0,cantidad:a.cantidad,origenId:origen?._id||null,salidaId});
+          otros.push({...ficha(p),catalogoOrigen:true,modoOrigen:a.modoOrigen,origenTipo:p.origen||"COMPRADO",precioCompra:salidaId?Number(p.costo||0):0,cantidad:a.cantidad,salidaId});
       }
       const doc=await documento("SALIDA",envioId,numero,dia,M,salidas,req,session);
       const e=new EnvioUnificado({_id:envioId,numero,fecha:fechaDia(dia),enviadoPor:req.usuarioCaja._id,nombreEnvio:persona(req),huella,observaciones:datos.observaciones,pedidos,huevos,pollos,otros,documentoSalidaId:doc?._id||null,referenciaSalida:doc?.referencia||""});
@@ -279,6 +313,30 @@ function mapaExacto(arr,esperados,clave="id"){
   return m;
 }
 function revisado(v){if(v!==true)throw fallo(400,"Marque todos los artículos como revisados.");}
+// Cantidad de origen y cantidad de destino son magnitudes distintas.
+function normalizarDestinos(a,d){
+  const q=cantidad(d.cantidadRecibida,true),motivo=txt(d.observaciones);
+  if(q>a.cantidad||(q!==a.cantidad&&!motivo))throw fallo(400,"Revise cantidad o explique la diferencia de "+a.descripcion+".");
+  if(norma(a.medida)==="UNIDAD"&&!Number.isInteger(q))throw fallo(400,"Indique unidades enteras de "+a.descripcion+".");
+  // La recepción antigua sólo es válida para los envíos anteriores.
+  if(d.destinos===undefined&&a.catalogoOrigen!==true)return {q,motivo,conversion:"",destinos:q?[{productoId:String(a.productoId),cantidad:q,cantidadOrigen:q}]:[]};
+  const destinos=unicos(lista(d.destinos,20).map(x=>({productoId:id(x.productoId),cantidad:cantidad(x.cantidad),cantidadOrigen:cantidad(x.cantidadOrigen)})),x=>x.productoId);
+  if(destinos.reduce((n,x)=>n+Math.round(x.cantidadOrigen*1e6),0)!==Math.round(q*1e6))throw fallo(400,"Distribuya toda la cantidad recibida de "+a.descripcion+" entre los productos de Tiendita.");
+  return {q,motivo,conversion:txt(d.conversion),destinos};
+}
+function verificarMagnitud(origen,destino,qOrigen,qDestino){
+  // Las magnitudes físicas conocidas no admiten equivalencias contradictorias.
+  const factores={KILO:["MASA",1000],GRAMO:["MASA",1],LITRO:["VOLUMEN",1],METRO:["LONGITUD",1]};
+  const o=factores[norma(origen)],d=factores[norma(destino)];
+  return !o||!d||o[0]!==d[0]||Math.abs(qOrigen*o[1]-qDestino*d[1])<=0.000001;
+}
+function verificarDestino(a,x,p,conversion){
+  if(!p.medida)throw fallo(400,"El producto "+p.descripcion+" no tiene unidad de medida.");
+  if(norma(p.medida)==="UNIDAD"&&!Number.isInteger(x.cantidad))throw fallo(400,"Indique unidades enteras de "+p.descripcion+".");
+  if(a.origenTipo&&(p.origen||"COMPRADO")!==a.origenTipo)throw fallo(409,"Revise el origen (comprado o producción propia) de "+p.descripcion+" en Tiendita.");
+  if(!verificarMagnitud(a.medida,p.medida,x.cantidadOrigen,x.cantidad))throw fallo(400,"La cantidad física no corresponde a la equivalencia entre "+a.medida+" y "+p.medida+" de "+p.descripcion+".");
+  if((norma(a.medida)!==norma(p.medida)||x.cantidad!==x.cantidadOrigen)&&!conversion)throw fallo(400,"Explique la conversión de "+a.descripcion+" a "+p.descripcion+".");
+}
 router.post("/:id/recepcion",async(req,res)=>{
   try{
     comprobarAcceso(req,T);
@@ -339,26 +397,43 @@ router.post("/:id/recepcion",async(req,res)=>{
         diferencias||=r.envio.tieneNovedades;
         pedidos.push({...p,recepcion:articulos});
       }
+      // Agrupar por artículo real de Tiendita: una entrada por producto en el documento.
+      const grupos=new Map();
       for(const a of envio.otros){
         const d=mo.get(String(a.productoId));revisado(d.revisado);
-        const q=cantidad(d.cantidadRecibida,true),motivo=txt(d.observaciones);
-        if(q>a.cantidad||q!==a.cantidad&&!motivo)throw fallo(400,"Revise cantidad o explique la diferencia de "+a.descripcion+".");
+        if(!Array.isArray(d.destinos))throw fallo(409,"Actualice la aplicación y seleccione los productos reales de Tiendita.");
+        const {q,motivo,conversion,destinos}=normalizarDestinos(a,d);
         if(q!==a.cantidad)diferencias=true;
-        let entradaId=null;
-        if(q>0){
-          const p=await productoValido(String(a.productoId),T,control,session);
-          if(norma(p.medida)==="UNIDAD"&&!Number.isInteger(q))throw fallo(400,"Indique unidades enteras de "+p.descripcion+".");
-          await Producto.updateOne({_id:p._id},{$inc:{__v:1}},{session});
-          // Evitar una entrada manual repetida antes de la recepción.
-          const posible=await Entrada.exists({productoId:p._id,...filtroSede(T),fecha:fechaDia(dia),cantidad:q,envioUnificadoId:null,pedidoId:null,loteId:null,movimientoHuevosId:null,gastoId:null}).session(session);
-          if(posible){
-            if(req.usuarioCaja.rol!=="ADMINISTRADOR"||!txt(d.autorizacionManual))throw fallo(409,"Posible entrada duplicada de "+p.descripcion+". La administradora debe revisar la entrada previa y justificar si es otro ingreso.");
-          }
-          const ent=new Entrada({fecha:fechaDia(dia),sede:T,productoId:p._id,codigo:p.codigo,categoria:p.categoria||"",cantidad:q,observacion:"ENVÍO DEL MONASTERIO",precioCompra:Number(a.precioCompra||0),precioVenta:Number(p.venta||0),envioUnificadoId:envio._id});
-          await ent.save({session});entradaId=ent._id;
-          entradas.push({productoId:p._id,codigo:p.codigo,descripcion:p.descripcion,categoria:p.categoria||"",unidad:p.medida,cantidad:q,precioVenta:Number(p.venta||0),entradaId});
+        const registro={...a,cantidadRecibida:q,observacionesRecepcion:motivo,conversion,entradaId:null,destinos:[],autorizacionManual:req.usuarioCaja.rol==="ADMINISTRADOR"?txt(d.autorizacionManual):""};
+        for(const x of destinos){
+          const p=await productoValido(x.productoId,T,control,session);
+          verificarDestino(a,x,p,conversion);
+          const costo=Number(a.precioCompra||0)*x.cantidadOrigen;
+          if(!Number.isFinite(costo)||costo<0)throw fallo(409,"Costo de origen inválido de "+a.descripcion+".");
+          const destino={...ficha(p),cantidad:x.cantidad,cantidadOrigen:x.cantidadOrigen,costoAsignado:costo,entradaId:null};
+          registro.destinos.push(destino);
+          const k=String(p._id),g=grupos.get(k)||{p,micro:0,costo:0,lineas:[]};
+          g.micro+=Math.round(x.cantidad*1e6);g.costo+=costo;g.lineas.push({registro,destino});grupos.set(k,g);
         }
-        otros.push({...a,cantidadRecibida:q,observacionesRecepcion:motivo,entradaId,autorizacionManual:req.usuarioCaja.rol==="ADMINISTRADOR"?txt(d.autorizacionManual):""});
+        otros.push(registro);
+      }
+      if(grupos.size>200)throw fallo(400,"El envío supera los 200 productos de destino. Revise las presentaciones.");
+      for(const {p,micro,costo,lineas} of grupos.values()){
+        const q=micro/1e6;
+        if(!Number.isFinite(costo)||!Number.isFinite(costo/q))throw fallo(409,"El costo distribuido de "+p.descripcion+" no es válido.");
+        await Producto.updateOne({_id:p._id},{$inc:{__v:1}},{session});
+        // Comprobar también las cantidades individuales, por si ya se ingresó una parte manualmente.
+        const cantidades=[...new Set([q,...lineas.map(l=>l.destino.cantidad)])];
+        const posible=await Entrada.exists({productoId:p._id,...filtroSede(T),fecha:fechaDia(dia),cantidad:{$in:cantidades},envioUnificadoId:null,pedidoId:null,loteId:null,movimientoHuevosId:null,gastoId:null}).session(session);
+        if(posible&&(req.usuarioCaja.rol!=="ADMINISTRADOR"||lineas.some(l=>!l.registro.autorizacionManual)))throw fallo(409,"Posible entrada duplicada de "+p.descripcion+". La administradora debe revisar la entrada previa y justificar si es otro ingreso.");
+        const ent=new Entrada({fecha:fechaDia(dia),sede:T,productoId:p._id,codigo:p.codigo,categoria:p.categoria||"",cantidad:q,observacion:"ENVÍO DEL MONASTERIO",precioCompra:costo/q,precioVenta:Number(p.venta||0),envioUnificadoId:envio._id});
+        await ent.save({session});
+        for(const l of lineas){
+          l.destino.entradaId=ent._id;
+          l.destino.precioCompra=l.destino.costoAsignado/l.destino.cantidad;
+          if(l.registro.destinos.length===1)l.registro.entradaId=ent._id;
+        }
+        entradas.push({productoId:p._id,codigo:p.codigo,descripcion:p.descripcion,categoria:p.categoria||"",unidad:p.medida,cantidad:q,precioVenta:Number(p.venta||0),entradaId:ent._id});
       }
       const doc=await documento("ENTRADA",envio._id,envio.numero,dia,T,entradas,req,session);
       envio.set({estado:diferencias?"RECIBIDO_CON_DIFERENCIAS":"RECIBIDO",fechaRecepcion:fechaDia(dia),recibidoPor:req.usuarioCaja._id,nombreRecepcion:persona(req),observacionesRecepcion:observaciones,claveRecepcion:solicitud,huellaRecepcion:huella,pedidos,huevos,pollos,otros,documentoEntradaId:doc?._id||null,referenciaEntrada:doc?.referencia||""});
@@ -367,5 +442,5 @@ router.post("/:id/recepcion",async(req,res)=>{
     return res.json({ok:true,envio:publico(e)});
   }catch(e){return err(res,e);}
 });
-export {normalizarSalida,mapaExacto};
+export {normalizarSalida,mapaExacto,normalizarDestinos,verificarDestino};
 export default router;
